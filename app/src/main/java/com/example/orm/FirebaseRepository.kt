@@ -2,13 +2,25 @@ package com.example.orm
 
 import com.google.android.gms.tasks.Tasks
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Source
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.time.Instant
 
 data class RemoteOption(val id: String, val name: String)
+
+val teachingSubjectIds = linkedMapOf(
+    "Toán" to "toan", "Ngoại ngữ" to "ngoai-ngu", "Vật lí" to "vat-li",
+    "Hóa học" to "hoa-hoc", "Sinh học" to "sinh-hoc", "Lịch sử" to "lich-su",
+    "Địa lí" to "dia-li", "GDKT&PL" to "gdkt-pl", "Công nghệ" to "cong-nghe", "Tin học" to "tin-hoc",
+)
+
+enum class FolderKind(val label: String) { GRADE("khối"), CLASS("lớp") }
 
 data class AnswerContext(
     val schoolId: String,
@@ -39,21 +51,65 @@ class FirebaseRepository(
     private val auth: FirebaseAuth,
     private val firestore: FirebaseFirestore,
 ) {
-    fun profile(uid: String): Map<String, Any?>? =
-        Tasks.await(firestore.document("users/$uid").get(), 25, TimeUnit.SECONDS)
-            .takeIf { it.exists() }?.data
+    fun watchProfile(uid: String, onChange: (Map<String, Any?>?, Exception?) -> Unit): ListenerRegistration =
+        firestore.document("users/$uid").addSnapshotListener { snapshot, error -> onChange(snapshot?.data, error) }
+
+    fun saveTeachingSubjects(uid: String, subjects: List<String>) {
+        Tasks.await(firestore.document("users/$uid").update("subjects", subjects), 25, TimeUnit.SECONDS)
+    }
+
+    fun requestAccess(user: FirebaseUser, schoolId: String, subjects: List<String>) {
+        val email = Tasks.await(user.getIdToken(false), 25, TimeUnit.SECONDS).claims["email"] as? String
+            ?: error("Tài khoản chưa có email để gửi yêu cầu.")
+        val reference = firestore.document("accessRequests/$schoolId/requests/${user.uid}")
+        Tasks.await(firestore.runTransaction { transaction ->
+            if (!transaction.get(reference).exists()) {
+                transaction.set(reference, mapOf(
+                    "uid" to user.uid, "schoolId" to schoolId, "email" to email,
+                    "displayName" to (user.displayName?.takeIf { it.isNotBlank() } ?: "Giáo viên"),
+                    "subjects" to subjects, "requested_at" to Instant.now().toString(),
+                ))
+            }
+        }, 25, TimeUnit.SECONDS)
+    }
 
     fun options(path: String): List<RemoteOption> = Tasks.await(
         firestore.collection(path).get(), 25, TimeUnit.SECONDS,
     ).documents.mapNotNull { document ->
-        document.getString("name")?.let { RemoteOption(document.id, it) }
-    }
+        document.getString("name")?.takeUnless { document.contains("deleted_at") }?.let { RemoteOption(document.id, it) }
+    }.sortedBy { it.name.lowercase() }
 
     fun years(schoolId: String) = options("schools/$schoolId/academicYears")
     fun grades(schoolId: String, yearId: String) = options("schools/$schoolId/academicYears/$yearId/grades")
     fun classes(schoolId: String, yearId: String, gradeId: String) = options(
         "schools/$schoolId/academicYears/$yearId/grades/$gradeId/classes",
     )
+
+    fun saveFolder(path: String, id: String?, name: String): RemoteOption {
+        val collection = firestore.collection(path)
+        val reference = if (id == null) collection.document() else collection.document(id)
+        val timestamp = Instant.now().toString()
+        return Tasks.await(firestore.runTransaction { transaction ->
+            if (id == null) {
+                transaction.set(reference, mapOf("name" to name, "created_at" to timestamp))
+            } else {
+                val current = transaction.get(reference)
+                check(current.exists() && !current.contains("deleted_at")) { "Thư mục đã bị xóa." }
+                transaction.update(reference, mapOf("name" to name, "updated_at" to timestamp))
+            }
+            RemoteOption(reference.id, name)
+        }, 25, TimeUnit.SECONDS)
+    }
+
+    fun removeFolder(path: String, id: String, uid: String) {
+        val reference = firestore.collection(path).document(id)
+        Tasks.await(firestore.runTransaction { transaction ->
+            val current = transaction.get(reference)
+            if (current.exists() && !current.contains("deleted_at")) {
+                transaction.update(reference, mapOf("deleted_at" to Instant.now().toString(), "deleted_by" to uid))
+            }
+        }, 25, TimeUnit.SECONDS)
+    }
 
     fun exams(context: AnswerContext): List<RemoteOption> {
         val parent = context.classPath()
@@ -75,13 +131,14 @@ class FirebaseRepository(
         val snapshot = try {
             Tasks.await(reference.get(Source.SERVER), 15, TimeUnit.SECONDS)
         } catch (networkError: Exception) {
+            if (isPermissionDenied(networkError)) throw networkError
             Tasks.await(reference.get(Source.CACHE), 8, TimeUnit.SECONDS)
         }
         if (!snapshot.exists()) return null
         return snapshot.data?.let { JSONObject(it) }
     }
 
-    fun saveAnswerKey(key: JSONObject, expectedRevision: Int?, uid: String): JSONObject {
+    fun saveAnswerKey(key: JSONObject, expectedRevision: Int?, originalKey: JSONObject?, uid: String): JSONObject {
         val context = AnswerContext(
             schoolId = key.getString("school_id"),
             yearId = key.getString("academic_year_id"),
@@ -96,8 +153,11 @@ class FirebaseRepository(
         )
         val documentId = answerKeyId(key.getString("code"), key.getString("subject"), key.optString("track"))
         val reference = firestore.document("${context.examPath()}/answerKeys/$documentId")
+        val originalId = originalKey?.optString("_document_id")?.takeIf { it.isNotBlank() }
+        val original = if (originalId == null || originalId == documentId) reference
+            else firestore.document("${context.examPath()}/answerKeys/$originalId")
         return Tasks.await(firestore.runTransaction { transaction ->
-            val current = transaction.get(reference)
+            val current = transaction.get(original)
             val revision = current.getLong("revision")?.toInt() ?: 0
             if (expectedRevision == null && current.exists()) {
                 throw IllegalStateException("Mã đề đã có. Hãy tải đáp án hiện tại trước khi sửa.")
@@ -105,14 +165,37 @@ class FirebaseRepository(
             if (expectedRevision != null && (!current.exists() || revision != expectedRevision)) {
                 throw IllegalStateException("Đáp án vừa được cập nhật trên web. Tải lại trước khi lưu.")
             }
+            if (originalKey != null && current.getString("updated_at").orEmpty() != originalKey.optString("updated_at")) {
+                error("Mã đề đã thay đổi. Hãy mở lại trước khi lưu.")
+            }
+            if (original.path != reference.path) {
+                check(!transaction.get(reference).exists()) { "Mã đề mới đã tồn tại." }
+                transaction.delete(original)
+            }
             val saved = JSONObject(key.toString())
                 .put("revision", revision + 1)
-                .put("updated_at", java.time.Instant.now().toString())
+                .put("updated_at", Instant.now().toString())
                 .put("updated_by", uid)
             transaction.set(reference, jsonMap(saved))
             saved
         }, 25, TimeUnit.SECONDS)
     }
+
+    fun removeAnswerKey(context: AnswerContext, id: String, revision: Int, updatedAt: String) {
+        val reference = firestore.document("${context.examPath()}/answerKeys/$id")
+        Tasks.await(firestore.runTransaction { transaction ->
+            val current = transaction.get(reference)
+            if (current.exists()) {
+                check((current.getLong("revision")?.toInt() ?: 0) == revision && current.getString("updated_at").orEmpty() == updatedAt) {
+                    "Mã đề vừa được cập nhật. Hãy kiểm tra lại trước khi xóa."
+                }
+                transaction.delete(reference)
+            }
+        }, 25, TimeUnit.SECONDS)
+    }
+
+    fun isPermissionDenied(error: Throwable) = generateSequence(error) { it.cause }
+        .filterIsInstance<FirebaseFirestoreException>().any { it.code == FirebaseFirestoreException.Code.PERMISSION_DENIED }
 
     fun signOut() = auth.signOut()
 
@@ -122,19 +205,7 @@ class FirebaseRepository(
     private fun AnswerContext.examPath() =
         "${classPath()}/subjects/${subjectId(subject)}/exams/$examId"
 
-    private fun subjectId(subject: String) = when (subject) {
-        "Toán" -> "toan"
-        "Ngoại ngữ" -> "ngoai-ngu"
-        "Vật lí" -> "vat-li"
-        "Hóa học" -> "hoa-hoc"
-        "Sinh học" -> "sinh-hoc"
-        "Lịch sử" -> "lich-su"
-        "Địa lí" -> "dia-li"
-        "GDKT&PL" -> "gdkt-pl"
-        "Công nghệ" -> "cong-nghe"
-        "Tin học" -> "tin-hoc"
-        else -> subject.lowercase().replace(" ", "-")
-    }
+    private fun subjectId(subject: String) = teachingSubjectIds.getValue(subject)
 
     private fun answerKeyId(code: String, subject: String, track: String) = when {
         subject != "Tin học" -> code

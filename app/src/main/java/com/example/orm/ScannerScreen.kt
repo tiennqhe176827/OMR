@@ -57,8 +57,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-val subjects = listOf("Toán", "Ngoại ngữ", "Vật lí", "Hóa học", "Sinh học", "Lịch sử", "Địa lí", "GDKT&PL", "Công nghệ", "Tin học")
-
 @Composable
 fun ScannerApp(vm: ScannerViewModel = viewModel()) {
     val context = LocalContext.current
@@ -112,6 +110,10 @@ fun ScannerApp(vm: ScannerViewModel = viewModel()) {
         RegistrationPendingScreen(vm)
         return
     }
+    if (vm.allowedSubjects.isEmpty()) {
+        TeachingSubjectsScreen(vm)
+        return
+    }
     val owner = LocalLifecycleOwner.current
     val currentRoute by rememberUpdatedState(route)
     DisposableEffect(owner) {
@@ -129,6 +131,14 @@ fun ScannerApp(vm: ScannerViewModel = viewModel()) {
     Scaffold { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             AppHeader(vm, route, onHome = { vm.pause(); route = "home" }, onSignOut = { vm.signOut() })
+            if (vm.approvalNotice != null) {
+                Surface(color = MaterialTheme.colorScheme.primaryContainer) {
+                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Tài khoản giáo viên đã được phê duyệt.", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = vm::dismissApproval) { Text("Đóng") }
+                    }
+                }
+            }
             val showProgress = vm.busy || !vm.ready
             if (route == "grading") {
                 Box(Modifier.fillMaxWidth().height(4.dp)) {
@@ -245,6 +255,8 @@ fun FirebaseSetupScreen(message: String) {
 fun LoginScreen(vm: ScannerViewModel) {
     var registering by rememberSaveable { mutableStateOf(false) }
     var displayName by rememberSaveable { mutableStateOf("") }
+    var schoolCode by rememberSaveable { mutableStateOf("") }
+    var selectedSubjects by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     var email by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
     var confirmPassword by rememberSaveable { mutableStateOf("") }
@@ -259,6 +271,8 @@ fun LoginScreen(vm: ScannerViewModel) {
             color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 5.dp, bottom = 20.dp))
         if (registering) OutlinedTextField(displayName, { displayName = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Họ và tên") },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Next), singleLine = true)
+        if (registering) OutlinedTextField(schoolCode, { schoolCode = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Mã trường") },
+            singleLine = true)
         OutlinedTextField(email, { email = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Email") },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next), singleLine = true)
         OutlinedTextField(password, { password = it }, modifier = Modifier.fillMaxWidth().padding(top = 10.dp), label = { Text("Mật khẩu") },
@@ -267,17 +281,19 @@ fun LoginScreen(vm: ScannerViewModel) {
         if (registering) OutlinedTextField(confirmPassword, { confirmPassword = it }, modifier = Modifier.fillMaxWidth().padding(top = 10.dp), label = { Text("Nhập lại mật khẩu") },
             visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done), singleLine = true)
+        if (registering) TeachingSubjectPicker(selectedSubjects, { selectedSubjects = it }, !vm.authBusy)
         val message = localError.ifBlank { vm.authMessage }
         if (message.isNotBlank()) Text(message, color = if (message.startsWith("Tài khoản") || message.startsWith("Quyền truy cập chưa") || message.startsWith("Đã gửi")) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
             style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 10.dp))
         Button(onClick = {
             localError = ""
             if (registering && password != confirmPassword) localError = "Mật khẩu xác nhận chưa khớp."
-            else if (registering) vm.register(displayName, email, password)
+            else if (registering) vm.register(displayName, email, password, schoolCode, selectedSubjects)
             else vm.signIn(email, password)
-        }, enabled = !vm.authBusy && email.isNotBlank() && password.isNotBlank() && (!registering || displayName.isNotBlank()),
+        }, enabled = !vm.authBusy && email.isNotBlank() && password.isNotBlank() &&
+            (!registering || (displayName.isNotBlank() && schoolCode.isNotBlank() && selectedSubjects.isNotEmpty())),
             modifier = Modifier.fillMaxWidth().padding(top = 18.dp)) {
-            Text(if (vm.authBusy) "Đang xử lý…" else if (registering) "Tạo tài khoản" else "Đăng nhập")
+            Text(if (vm.authBusy) "Đang xử lý…" else if (registering) "Gửi yêu cầu tham gia" else "Đăng nhập")
         }
         if (!registering) TextButton(onClick = { vm.resetPassword(email) }, enabled = !vm.authBusy && email.isNotBlank(), modifier = Modifier.align(Alignment.CenterHorizontally)) {
             Text("Quên mật khẩu?")
@@ -293,17 +309,58 @@ fun LoginScreen(vm: ScannerViewModel) {
 
 @Composable
 fun RegistrationPendingScreen(vm: ScannerViewModel) {
+    var schoolCode by rememberSaveable(vm.pendingSchoolId) { mutableStateOf(vm.pendingSchoolId) }
+    var selectedSubjects by rememberSaveable(vm.pendingSubjects) { mutableStateOf(vm.pendingSubjects) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp),
         verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text("Đang chờ cấp quyền", style = MaterialTheme.typography.headlineMedium)
+        Text(if (vm.accessBlocked.isBlank()) "Đang chờ cấp quyền" else "Quyền truy cập", style = MaterialTheme.typography.headlineMedium)
         Text(vm.profileDisplayName.ifBlank { vm.firebaseUser?.email.orEmpty() },
             style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp))
-        Text(vm.authMessage.ifBlank { "Quản trị viên cần gán trường và vai trò trước khi bạn truy cập dữ liệu." },
+        Text(vm.accessBlocked.ifBlank { vm.authMessage.ifBlank { "Gửi yêu cầu đến quản trị viên để truy cập dữ liệu trường." } },
             color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 12.dp))
-        Button(onClick = { vm.refreshAccess() }, enabled = !vm.authBusy, modifier = Modifier.fillMaxWidth().padding(top = 20.dp)) {
-            Text(if (vm.authBusy) "Đang kiểm tra…" else "Kiểm tra quyền truy cập")
+        if (vm.accessBlocked.isBlank()) {
+            OutlinedTextField(schoolCode, { schoolCode = it }, modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                label = { Text("Mã trường") }, singleLine = true, enabled = !vm.accessRequestBusy)
+            TeachingSubjectPicker(selectedSubjects, { selectedSubjects = it }, !vm.accessRequestBusy)
+            Button(onClick = { vm.sendAccessRequest(schoolCode, selectedSubjects) },
+                enabled = !vm.accessRequestBusy && schoolCode.isNotBlank() && selectedSubjects.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                Text(if (vm.accessRequestBusy) "Đang gửi…" else "Gửi yêu cầu tham gia")
+            }
+            TextButton(onClick = vm::refreshAccess, enabled = !vm.accessRequestBusy) { Text("Kiểm tra quyền truy cập") }
         }
-        TextButton(onClick = { vm.signOut() }) { Text("Đăng xuất") }
+        TextButton(onClick = vm::signOut, enabled = !vm.accessRequestBusy) { Text("Đăng xuất") }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TeachingSubjectPicker(selected: List<String>, onChange: (List<String>) -> Unit, enabled: Boolean) {
+    Column(Modifier.fillMaxWidth().padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Môn bạn dạy", style = MaterialTheme.typography.titleSmall)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            teachingSubjectIds.keys.forEach { subject ->
+                val checked = subject in selected
+                FilterChip(selected = checked, enabled = enabled,
+                    onClick = { onChange(if (checked) selected - subject else selected + subject) },
+                    label = { Text(subject) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun TeachingSubjectsScreen(vm: ScannerViewModel) {
+    var selected by rememberSaveable { mutableStateOf(vm.pendingSubjects) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.Center) {
+        Text("Chọn môn bạn dạy", style = MaterialTheme.typography.headlineMedium)
+        if (vm.approvalNotice != null) Text("Tài khoản giáo viên đã được phê duyệt.",
+            color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp))
+        TeachingSubjectPicker(selected, { selected = it }, !vm.accessRequestBusy)
+        if (vm.authMessage.isNotBlank()) Text(vm.authMessage, color = MaterialTheme.colorScheme.error)
+        Button(onClick = { vm.saveTeachingSubjects(selected) }, enabled = !vm.accessRequestBusy && selected.isNotEmpty(),
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) { Text("Lưu môn học") }
+        TextButton(onClick = vm::signOut, enabled = !vm.accessRequestBusy) { Text("Đăng xuất") }
     }
 }
 
@@ -338,7 +395,7 @@ internal fun ExamContextFields(vm: ScannerViewModel, groupClassWithYear: Boolean
             RemoteChoiceMenu("Lớp", vm.classId, vm.classOptions, enabled, vm::selectClass, Modifier.fillMaxWidth())
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            StringChoiceMenu("Môn", vm.subject, subjects, enabled, vm::selectSubject, Modifier.weight(1f))
+            StringChoiceMenu("Môn", vm.subject, vm.allowedSubjects, enabled && vm.allowedSubjects.isNotEmpty(), vm::selectSubject, Modifier.weight(1f))
             RemoteChoiceMenu("Bài kiểm tra", vm.examId, vm.examOptions, enabled, vm::selectExam, Modifier.weight(1.35f))
         }
         if (vm.subject == "Tin học") {

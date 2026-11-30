@@ -9,6 +9,10 @@ service cloud.firestore {
       return /databases/$(database)/documents/users/$(request.auth.uid);
     }
 
+    function canEnroll(uid) {
+      return !exists(/databases/$(database)/documents/accountDeletions/$(uid));
+    }
+
     function belongsToSchool(schoolId) {
       return signedIn()
         && exists(profilePath())
@@ -31,32 +35,77 @@ service cloud.firestore {
         && get(profilePath()).data.status == 'active';
     }
 
+    function validSubjects(subjects) {
+      return subjects is list
+        && subjects.size() > 0
+        && subjects.size() <= 10
+        && subjects.size() == subjects.toSet().size()
+        && subjects.hasOnly([
+          'toan', 'ngoai-ngu', 'vat-li', 'hoa-hoc', 'sinh-hoc',
+          'lich-su', 'dia-li', 'gdkt-pl', 'cong-nghe', 'tin-hoc'
+        ]);
+    }
+
+    function matchesRequest(requestPath, uid, schoolId) {
+      let application = get(requestPath).data;
+      return exists(requestPath)
+        && application.uid == uid
+        && application.schoolId == schoolId
+        && application.email == request.resource.data.email
+        && application.get('subjects', null) == request.resource.data.get('subjects', null)
+        && (!('subjects' in request.resource.data) || validSubjects(request.resource.data.subjects));
+    }
+
+    function teaches(subjectId) {
+      let profile = get(profilePath()).data;
+      return !('subjects' in profile) || subjectId in profile.subjects;
+    }
+
+    function activeFolder(path) {
+      return exists(path) && !('deleted_at' in get(path).data);
+    }
+
+    function canUpdateFolder() {
+      return !('deleted_at' in resource.data)
+        && (!('deleted_at' in request.resource.data)
+          || (request.resource.data.deleted_at is string
+            && request.resource.data.deleted_by == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deleted_at', 'deleted_by'])));
+    }
+
     match /users/{uid} {
       allow get: if (signedIn() && request.auth.uid == uid)
         || (resource.data.schoolId is string && isSchoolAdmin(resource.data.schoolId));
       allow list: if resource.data.schoolId is string
         && isSchoolAdmin(resource.data.schoolId);
-      allow create: if request.resource.data.role == 'teacher'
+      allow create: if canEnroll(uid)
+        && request.resource.data.role == 'teacher'
         && request.resource.data.status == 'active'
         && request.resource.data.schoolId is string
         && isSchoolAdmin(request.resource.data.schoolId)
         && request.resource.data.approved_by == request.auth.uid
         && request.resource.data.keys().hasOnly([
           'email', 'displayName', 'schoolId', 'role', 'status',
-          'requested_at', 'approved_at', 'approved_by'
+          'requested_at', 'approved_at', 'approved_by', 'subjects'
         ])
-        && exists(/databases/$(database)/documents/accessRequests/$(request.resource.data.schoolId)/requests/$(uid))
-        && get(/databases/$(database)/documents/accessRequests/$(request.resource.data.schoolId)/requests/$(uid)).data.uid == uid
-        && get(/databases/$(database)/documents/accessRequests/$(request.resource.data.schoolId)/requests/$(uid)).data.schoolId == request.resource.data.schoolId
-        && get(/databases/$(database)/documents/accessRequests/$(request.resource.data.schoolId)/requests/$(uid)).data.email == request.resource.data.email;
+        && matchesRequest(
+          /databases/$(database)/documents/accessRequests/$(request.resource.data.schoolId)/requests/$(uid),
+          uid, request.resource.data.schoolId
+        );
       allow update: if resource.data.schoolId is string
         && isSchoolAdmin(resource.data.schoolId)
         && request.resource.data.schoolId == resource.data.schoolId
         && resource.data.role in ['teacher', 'suspended']
+        && resource.data.get('status', '') != 'deleting'
         && request.resource.data.role in ['teacher', 'suspended']
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'status', 'updated_at'])
         && ((request.resource.data.role == 'teacher' && request.resource.data.status == 'active')
           || (request.resource.data.role == 'suspended' && request.resource.data.status == 'revoked'));
+      allow update: if signedIn() && request.auth.uid == uid
+        && resource.data.role == 'teacher' && resource.data.status == 'active'
+        && !validSubjects(resource.data.get('subjects', []))
+        && validSubjects(request.resource.data.subjects)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['subjects']);
       allow delete: if false;
     }
 
@@ -64,24 +113,50 @@ service cloud.firestore {
       allow read: if belongsToSchool(schoolId);
       allow write: if canManageAcademicData(schoolId);
 
-      match /{document=**} {
-        allow read: if canManageAcademicData(schoolId);
-        allow create, update, delete: if canManageAcademicData(schoolId);
+      match /academicYears/{yearId} {
+        allow read, create, update: if canManageAcademicData(schoolId);
+
+        match /grades/{gradeId} {
+          allow read: if canManageAcademicData(schoolId);
+          allow create: if canManageAcademicData(schoolId)
+            && !('deleted_at' in request.resource.data);
+          allow update: if canManageAcademicData(schoolId) && canUpdateFolder();
+
+          match /classes/{classId} {
+            function activeGrade() {
+              return activeFolder(/databases/$(database)/documents/schools/$(schoolId)/academicYears/$(yearId)/grades/$(gradeId));
+            }
+
+            allow read: if canManageAcademicData(schoolId) && activeGrade();
+            allow create: if canManageAcademicData(schoolId) && activeGrade()
+              && !('deleted_at' in request.resource.data);
+            allow update: if canManageAcademicData(schoolId) && activeGrade() && canUpdateFolder();
+
+            match /subjects/{subjectId}/{document=**} {
+              allow read, write: if canManageAcademicData(schoolId) && activeGrade()
+                && activeFolder(/databases/$(database)/documents/schools/$(schoolId)/academicYears/$(yearId)/grades/$(gradeId)/classes/$(classId))
+                && teaches(subjectId);
+            }
+          }
+        }
       }
     }
 
     match /accessRequests/{schoolId}/requests/{uid} {
       allow create: if signedIn()
         && request.auth.uid == uid
+        && canEnroll(uid)
         && request.resource.data.uid == uid
         && request.resource.data.schoolId == schoolId
         && request.resource.data.email is string
         && request.resource.data.email == request.auth.token.email
         && request.resource.data.displayName is string
-        && request.resource.data.keys().hasOnly(['uid', 'schoolId', 'email', 'displayName', 'requested_at'])
+        && request.resource.data.keys().hasOnly(['uid', 'schoolId', 'email', 'displayName', 'requested_at', 'subjects'])
+        && (!('subjects' in request.resource.data) || validSubjects(request.resource.data.subjects))
         && exists(/databases/$(database)/documents/schools/$(schoolId));
       allow get: if (signedIn() && request.auth.uid == uid) || isSchoolAdmin(schoolId);
-      allow list, delete: if isSchoolAdmin(schoolId);
+      allow list: if isSchoolAdmin(schoolId);
+      allow delete: if isSchoolAdmin(schoolId) && canEnroll(uid);
       allow update: if false;
     }
 

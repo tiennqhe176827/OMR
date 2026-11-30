@@ -24,9 +24,10 @@ import org.json.JSONObject
 fun AnswerManagementScreen(vm: ScannerViewModel, onImport: () -> Unit) {
     val context = vm.answerContextOrNull()
     var expandedOverride by rememberSaveable { mutableStateOf<Boolean?>(null) }
-    var creating by rememberSaveable { mutableStateOf(false) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
     var newCode by rememberSaveable { mutableStateOf("") }
     var showFeedback by rememberSaveable { mutableStateOf(false) }
+    var keyToDelete by remember(context) { mutableStateOf<JSONObject?>(null) }
     val contextExpanded = expandedOverride ?: (context == null)
     val canEdit = vm.ready && !vm.busy && context != null
     val keys = vm.answerKeyOptions
@@ -67,15 +68,20 @@ fun AnswerManagementScreen(vm: ScannerViewModel, onImport: () -> Unit) {
                 item("tabs") {
                     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                         SegmentedButton(
-                            selected = !creating,
-                            onClick = { creating = false },
-                            shape = SegmentedButtonDefaults.itemShape(0, 2),
-                        ) { Text("Mã đề đã tạo") }
+                            selected = tab == 0,
+                            onClick = { tab = 0 },
+                            shape = SegmentedButtonDefaults.itemShape(0, 3),
+                        ) { Text("Mã đề") }
                         SegmentedButton(
-                            selected = creating,
-                            onClick = { creating = true },
-                            shape = SegmentedButtonDefaults.itemShape(1, 2),
+                            selected = tab == 1,
+                            onClick = { tab = 1 },
+                            shape = SegmentedButtonDefaults.itemShape(1, 3),
                         ) { Text("Tạo / Nhập") }
+                        SegmentedButton(
+                            selected = tab == 2,
+                            onClick = { tab = 2 },
+                            shape = SegmentedButtonDefaults.itemShape(2, 3),
+                        ) { Text("Khối / Lớp") }
                     }
                 }
                 if (showFeedback && vm.message.isNotBlank()) {
@@ -86,7 +92,9 @@ fun AnswerManagementScreen(vm: ScannerViewModel, onImport: () -> Unit) {
                         }
                     }
                 }
-                if (creating) {
+                if (tab == 2) {
+                    item("academic-folders") { AcademicFoldersPanel(vm) { runAnswerAction(it) } }
+                } else if (tab == 1) {
                     item("new-key") {
                         NewAnswerKeyForm(
                             code = newCode,
@@ -127,17 +135,23 @@ fun AnswerManagementScreen(vm: ScannerViewModel, onImport: () -> Unit) {
                         }
                         keys.isEmpty() -> item("empty") {
                             AnswerListNotice("Bài thi này chưa có mã đề.") {
-                                TextButton(onClick = { creating = true }) { Text("Tạo mã đề") }
+                                TextButton(onClick = { tab = 1 }) { Text("Tạo mã đề") }
                             }
                         }
                         else -> items(rows, key = { it.first().optString("_document_id") }) { row ->
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 row.forEach { key ->
                                     val documentId = key.optString("_document_id")
-                                    AnswerKeyTile(key, documentId == vm.selectedAnswerKeyId, canEdit, Modifier.weight(1f)) {
-                                        runAnswerAction {
-                                            vm.selectAnswerKey(documentId)
-                                            vm.loadSelectedAnswerKey()
+                                    Column(Modifier.weight(1f)) {
+                                        AnswerKeyTile(key, documentId == vm.selectedAnswerKeyId, canEdit, Modifier.fillMaxWidth()) {
+                                            runAnswerAction {
+                                                vm.selectAnswerKey(documentId)
+                                                vm.loadSelectedAnswerKey()
+                                            }
+                                        }
+                                        TextButton(onClick = { keyToDelete = key }, enabled = canEdit,
+                                            modifier = Modifier.align(Alignment.End)) {
+                                            Text("Xóa", color = if (canEdit) colors.error else colors.onSurfaceVariant)
                                         }
                                     }
                                 }
@@ -148,6 +162,72 @@ fun AnswerManagementScreen(vm: ScannerViewModel, onImport: () -> Unit) {
                 }
             }
         }
+    }
+    keyToDelete?.let { item ->
+        val code = item.optString("code")
+        AlertDialog(onDismissRequest = { keyToDelete = null }, title = { Text("Xóa mã đề $code?") },
+            text = { Text("Đáp án này sẽ bị xóa khỏi bài kiểm tra.") },
+            confirmButton = { TextButton(onClick = {
+                keyToDelete = null
+                runAnswerAction { vm.deleteAnswerKey(item) }
+            }) { Text("Xóa", color = colors.error) } },
+            dismissButton = { TextButton(onClick = { keyToDelete = null }) { Text("Hủy") } })
+    }
+}
+
+@Composable
+private fun AcademicFoldersPanel(vm: ScannerViewModel, onAction: (() -> Unit) -> Unit) {
+    var kind by remember { mutableStateOf(FolderKind.GRADE) }
+    var editing by remember { mutableStateOf<RemoteOption?>(null) }
+    var name by remember { mutableStateOf<String?>(null) }
+    var deleting by remember { mutableStateOf<RemoteOption?>(null) }
+    val options = if (kind == FolderKind.GRADE) vm.gradeOptions else vm.classOptions
+    val canManage = !vm.busy && vm.canManageFolder(kind)
+    val colors = MaterialTheme.colorScheme
+    Surface(color = colors.surface, shape = MaterialTheme.shapes.large, border = BorderStroke(1.dp, colors.outlineVariant)) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                FilterChip(selected = kind == FolderKind.GRADE, onClick = { kind = FolderKind.GRADE; name = null }, label = { Text("Khối") })
+                FilterChip(selected = kind == FolderKind.CLASS, onClick = { kind = FolderKind.CLASS; name = null }, label = { Text("Lớp") })
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { editing = null; name = "" }, enabled = canManage) { Text("Thêm ${kind.label}") }
+            }
+            val scope = if (kind == FolderKind.GRADE) vm.academicYear else vm.gradeName
+            if (scope.isNotBlank()) Text(scope, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+            if (options.isEmpty()) {
+                Text(if (vm.canManageFolder(kind)) "Chưa có ${kind.label}." else "Chọn năm học và khối ở phần Bài kiểm tra.",
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            options.forEach { item ->
+                HorizontalDivider(color = colors.outlineVariant)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(item.name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                    TextButton(onClick = { editing = item; name = item.name }, enabled = canManage) { Text("Sửa") }
+                    TextButton(onClick = { deleting = item }, enabled = canManage) {
+                        Text("Xóa", color = if (canManage) colors.error else colors.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+    }
+    name?.let { value ->
+        AlertDialog(onDismissRequest = { name = null }, title = { Text(if (editing == null) "Thêm ${kind.label}" else "Sửa tên ${kind.label}") },
+            text = { OutlinedTextField(value, { name = it }, label = { Text("Tên ${kind.label}") }, singleLine = true) },
+            confirmButton = { TextButton(onClick = {
+                val current = editing
+                name = null
+                onAction { vm.updateFolder(kind, current, value) }
+            }, enabled = value.isNotBlank()) { Text("Lưu") } },
+            dismissButton = { TextButton(onClick = { name = null }) { Text("Hủy") } })
+    }
+    deleting?.let { item ->
+        AlertDialog(onDismissRequest = { deleting = null }, title = { Text("Xóa ${item.name}?") },
+            text = { Text("Thư mục cùng dữ liệu bên trong sẽ được ẩn khỏi danh sách.") },
+            confirmButton = { TextButton(onClick = {
+                deleting = null
+                onAction { vm.updateFolder(kind, item, null) }
+            }) { Text("Xóa", color = colors.error) } },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Hủy") } })
     }
 }
 

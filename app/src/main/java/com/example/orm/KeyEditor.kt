@@ -7,6 +7,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import org.json.JSONArray
@@ -24,6 +26,11 @@ fun KeyEditor(vm: ScannerViewModel, onExport: () -> Unit) {
                 Text("Đáp án ${data.getString("subject")} • mã ${data.getString("code")}", style = MaterialTheme.typography.titleLarge)
                 Text(data.getString("exam"))
                 Text(vm.message, color = MaterialTheme.colorScheme.primary)
+                OutlinedTextField(data.optString("code"), {
+                    data.put("code", it.filter { character -> character in '0'..'9' }.take(16))
+                    vm.keyText = data.toString()
+                }, label = { Text("Mã đề") }, enabled = !vm.busy, singleLine = true,
+                    modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 Row {
                     Button(onClick = vm::saveKey, enabled = !vm.busy) { Text("Lưu") }
                     TextButton(onClick = onExport, enabled = !vm.busy) { Text("Xuất") }

@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT.parent / 'cdtd/omr_system'))
 sys.path.insert(0, str(ROOT / 'app/src/main/python'))
 import cv2
 import numpy as np
-from android_bridge import Scanner, camera_image, save_key, load_key, grade_result, key_skeleton
+from android_bridge import Scanner, camera_image, clear_cached_key, save_key, load_key, grade_result, key_skeleton
 from camera_tracker import SheetTracker
 from omr.io import read_image
 from tools.synthetic_fixture import create_fixture
@@ -222,6 +222,21 @@ class CameraBridgeTests(unittest.TestCase):
                 report = json.loads(archive.read('diagnostic.json'))
                 self.assertEqual(report['last_response']['error'], error['error'])
                 self.assertIn('total_ms', report['tracking'])
+
+    def test_deleted_key_cache_is_cleared_only_in_its_original_class(self):
+        with tempfile.TemporaryDirectory() as directory:
+            common = {"school_id": "school", "academic_year_id": "2026", "grade_id": "10", "exam_id": "midterm"}
+
+            def make_context(class_id):
+                return json.dumps({**common, "class_id": class_id})
+
+            for classroom in ("10a1", "10a2"):
+                key = json.loads(key_skeleton("Thi", "Ngoại ngữ", "001", "", make_context(classroom)))
+                key["phan_1"] = dict.fromkeys(key["phan_1"], "A")
+                save_key(directory, json.dumps(key), -1)
+            clear_cached_key(directory, "Thi", "Ngoại ngữ", "001", "", make_context("10a1"))
+            self.assertIsNone(json.loads(load_key(directory, "Thi", "Ngoại ngữ", "001", "", make_context("10a1"))))
+            self.assertIsNotNone(json.loads(load_key(directory, "Thi", "Ngoại ngữ", "001", "", make_context("10a2"))))
 
     def test_key_revision_and_grading_contract(self):
         with tempfile.TemporaryDirectory() as directory:

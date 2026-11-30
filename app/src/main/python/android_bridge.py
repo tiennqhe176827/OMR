@@ -264,6 +264,14 @@ def load_key(directory, exam, subject, code, track, context_json='{}'):
         exam, subject, code, track, context.get('school_id', ''), context.get('academic_year_id', ''),
         context.get('grade_id', ''), context.get('class_id', ''), context.get('exam_id', '')))
 
+def clear_cached_key(directory, exam, subject, code, track, context_json='{}'):
+    context = json.loads(context_json)
+    AnswerKeyStore(Path(directory) / 'answer_keys').path(
+        exam, subject, code, track, context.get('school_id', ''), context.get('academic_year_id', ''),
+        context.get('grade_id', ''), context.get('class_id', ''), context.get('exam_id', ''),
+    ).unlink(missing_ok=True)
+
+
 def _review_questions(result, subject):
     roster = result.get('grading', {}).get('answer_key', {})
     limits = PROFILES.get(subject)
