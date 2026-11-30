@@ -975,16 +975,20 @@ private fun connectAccount(user: FirebaseUser) {
                 if (raw == null) {
                     main.post { busy = false; message = "Chưa có đáp án mã $code trong lớp này. Bấm Tạo đáp án." }
                 } else {
-                    val validated = bridge.callAttr("validate_key_json", raw).toString()
-                    val key = JSONObject(validated)
+                    val key = if (load) {
+                        JSONObject(bridge.callAttr("validate_key_json", raw).toString())
+                    } else {
+                        JSONObject(raw)
+                    }
+                    val prepared = key.toString()
                     if (load && firebaseRepository != null && key.has("revision")) {
-                        bridge.callAttr("cache_key", directory.absolutePath, validated)
+                        bridge.callAttr("cache_key", directory.absolutePath, prepared)
                     }
                     main.post {
                         busy = false
                         keyRevision = if (key.has("revision")) key.optInt("revision", -1) else -1
                         openedKey = null
-                        keyText = validated
+                        keyText = prepared
                         if (load) message = "Đáp án đã tải về. Kiểm tra rồi lưu nếu cần thay đổi."
                     }
                 }
