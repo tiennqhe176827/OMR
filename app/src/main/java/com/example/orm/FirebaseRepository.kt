@@ -85,13 +85,13 @@ class FirebaseRepository(
         "schools/$schoolId/academicYears/$yearId/grades/$gradeId/classes",
     )
 
-    fun saveFolder(path: String, id: String?, name: String): RemoteOption {
+    fun saveFolder(path: String, id: String?, name: String, uid: String): RemoteOption {
         val collection = firestore.collection(path)
         val reference = if (id == null) collection.document() else collection.document(id)
         val timestamp = Instant.now().toString()
         return Tasks.await(firestore.runTransaction { transaction ->
             if (id == null) {
-                transaction.set(reference, mapOf("name" to name, "created_at" to timestamp))
+                transaction.set(reference, mapOf("name" to name, "created_at" to timestamp, "created_by" to uid))
             } else {
                 val current = transaction.get(reference)
                 check(current.exists() && !current.contains("deleted_at")) { "Thư mục đã bị xóa." }
@@ -176,6 +176,10 @@ class FirebaseRepository(
                 .put("revision", revision + 1)
                 .put("updated_at", Instant.now().toString())
                 .put("updated_by", uid)
+            val creatorId = originalKey?.optString("created_by")?.takeIf { it.isNotBlank() }
+                ?: uid.takeIf { originalKey == null }
+            if (creatorId != null) saved.put("created_by", creatorId)
+            else saved.remove("created_by")
             transaction.set(reference, jsonMap(saved))
             saved
         }, 25, TimeUnit.SECONDS)

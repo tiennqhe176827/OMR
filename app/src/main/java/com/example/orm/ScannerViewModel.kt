@@ -476,7 +476,7 @@ private fun connectAccount(user: FirebaseUser) {
         busy = true
         firebaseWorker.execute {
             try {
-                val saved = if (name != null) repository.saveFolder(path, entry?.id, name) else {
+                val saved = if (name != null) repository.saveFolder(path, entry?.id, name, uid) else {
                     repository.removeFolder(path, requireNotNull(entry).id, uid)
                     null
                 }
@@ -974,9 +974,20 @@ private fun connectAccount(user: FirebaseUser) {
         busy = true
         firebaseWorker.execute {
             try {
-                val imported = JSONObject(text)
-                if (imported.optString("subject") != subject || imported.optString("exam") != exam) {
-                    error("JSON phải khớp môn và bài kiểm tra đang chọn.")
+                val root = JSONObject(text.removePrefix("\uFEFF").trim())
+                val imported = root.optJSONObject("answer_key")
+                    ?: root.optJSONObject("answerKey")
+                    ?: root.optJSONObject("grading")?.optJSONObject("answer_key")
+                    ?: root
+                val sourceSubject = imported.optString("subject")
+                if (sourceSubject.isNotBlank() && sourceSubject != subject) {
+                    error("JSON thuộc môn $sourceSubject, còn môn đang chọn là $subject.")
+                }
+                val sourceExam = imported.optString("exam")
+                val contextChanged = sourceExam.isNotBlank() && sourceExam != exam
+                val sourceCode = imported.opt("code")
+                if (sourceCode is Number && sourceCode.toString().matches(Regex("\\d{1,16}"))) {
+                    imported.put("code", sourceCode.toString())
                 }
                 context.fields().keys().asSequence().forEach { field -> imported.put(field, context.fields().get(field)) }
                 val validated = bridge.callAttr("validate_key_json", imported.toString()).toString()
@@ -987,7 +998,12 @@ private fun connectAccount(user: FirebaseUser) {
                     if (subject == "Tin học") track = key.getString("track")
                     keyRevision = -1; keyText = validated
                     openedKey = null
-                    message = "JSON hợp lệ. Kiểm tra đáp án rồi bấm Lưu để đồng bộ."
+                    message = when {
+                        imported !== root && contextChanged -> "Đã lấy đáp án từ JSON kết quả vào bài kiểm tra đang chọn. Kiểm tra rồi bấm Lưu."
+                        imported !== root -> "Đã tìm thấy đáp án trong JSON kết quả. Kiểm tra rồi bấm Lưu để đồng bộ."
+                        contextChanged -> "JSON hợp lệ. Đã nạp cho bài kiểm tra đang chọn; kiểm tra rồi bấm Lưu."
+                        else -> "JSON hợp lệ. Kiểm tra đáp án rồi bấm Lưu để đồng bộ."
+                    }
                 }
             } catch (e: Exception) {
                 main.post { busy = false; message = e.message ?: "JSON chưa đúng định dạng." }

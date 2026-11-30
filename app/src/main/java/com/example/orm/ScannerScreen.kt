@@ -86,7 +86,7 @@ fun ScannerApp(vm: ScannerViewModel = viewModel()) {
     val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.worker.execute {
             try {
-                val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: error("Không đọc được file")
+                val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: error("Không đọc được file")
                 android.os.Handler(context.mainLooper).post { vm.importKey(text) }
             } catch (e: Exception) { android.os.Handler(context.mainLooper).post { vm.message = "Lỗi nhập: ${e.message}" } }
         }
