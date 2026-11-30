@@ -15,4 +15,7 @@
 local.properties
 /.tools/
 /dist/
+# JetBrains may recreate workspace metadata for the old nested web module.
+web/.idea/
 __pycache__/
+app/google-services.json

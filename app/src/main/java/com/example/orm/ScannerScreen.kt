@@ -20,9 +20,12 @@ import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -36,6 +39,11 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -54,7 +62,7 @@ val subjects = listOf("Toán", "Ngoại ngữ", "Vật lí", "Hóa học", "Sinh
 @Composable
 fun ScannerApp(vm: ScannerViewModel = viewModel()) {
     val context = LocalContext.current
-    var tab by rememberSaveable { mutableStateOf(0) }
+    var route by rememberSaveable { mutableStateOf("home") }
     var permission by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
     var requested by rememberSaveable { mutableStateOf(false) }
     val request = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { permission = it; requested = true }
@@ -85,14 +93,33 @@ fun ScannerApp(vm: ScannerViewModel = viewModel()) {
             } catch (e: Exception) { android.os.Handler(context.mainLooper).post { vm.message = "Lỗi nhập: ${e.message}" } }
         }
     }
+    if (!vm.firebaseConfigured) {
+        FirebaseSetupScreen(vm.authMessage)
+        return
+    }
+    if (vm.firebaseUser == null) {
+        LoginScreen(vm)
+        return
+    }
+    if (vm.authBusy) {
+        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+            CircularProgressIndicator()
+            Text("Đang tải tài khoản và lớp học…", modifier = Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall)
+        }
+        return
+    }
+    if (vm.schoolId.isBlank()) {
+        RegistrationPendingScreen(vm)
+        return
+    }
     val owner = LocalLifecycleOwner.current
-    val currentTab by rememberUpdatedState(tab)
+    val currentRoute by rememberUpdatedState(route)
     DisposableEffect(owner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) vm.pause()
             if (event == Lifecycle.Event.ON_START) {
                 permission = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-                if (currentTab == 0 && vm.result == null && vm.keyText == null &&
+                if (currentRoute == "grading" && vm.result == null && vm.keyText == null &&
                     vm.capturedPreview == null && !vm.busy) vm.reset()
             }
         }
@@ -100,71 +127,34 @@ fun ScannerApp(vm: ScannerViewModel = viewModel()) {
         onDispose { owner.lifecycle.removeObserver(observer) }
     }
     Scaffold { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
-            Text("OMR • Camera 1.17", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(vertical = 4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("Quét phiếu", "Đáp án", "Lịch sử").forEachIndexed { index, title ->
-                    FilterChip(selected = tab == index, enabled = !vm.busy && vm.ready,
-                        onClick = { tab = index; vm.pause(); if (index == 0 && vm.result == null) vm.reset() }, label = { Text(title) })
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            AppHeader(vm, route, onHome = { vm.pause(); route = "home" }, onSignOut = { vm.signOut() })
+            val showProgress = vm.busy || !vm.ready
+            if (route == "grading") {
+                Box(Modifier.fillMaxWidth().height(4.dp)) {
+                    if (showProgress) LinearProgressIndicator(Modifier.fillMaxSize())
                 }
-            }
-            Text(vm.message, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(vertical = 8.dp))
-            if (vm.busy || !vm.ready) LinearProgressIndicator(Modifier.fillMaxWidth())
-            when (tab) {
-                0 -> if (vm.result != null) {
-                    ResultPanel(vm, Modifier.weight(1f), onExport = {
-                        vm.pendingExport = vm.result!!.toString(2); export.launch("omr-${System.currentTimeMillis()}.json")
-                    })
-                } else {
-                    val sheetNames = mapOf("current" to "Mẫu phiếu hiện tại", "cv1239" to "THPT CV 1239 • mã đề 4 số")
-                    ChoiceMenu(sheetNames[vm.sheetTemplate] ?: sheetNames.getValue("current"), sheetNames.values.toList(), vm.ready && !vm.busy) { name ->
-                        vm.selectSheetTemplate(sheetNames.entries.first { it.value == name }.key)
+            } else if (showProgress) LinearProgressIndicator(Modifier.fillMaxWidth())
+            when (route) {
+                "grading-setup" -> GradingSetupScreen(vm, onStart = { vm.reset(); route = "grading" })
+                "grading" -> GradingScreen(vm, permission, requested, request, context,
+                    onSetup = { vm.pause(); route = "grading-setup" },
+                    onExport = {
+                        vm.pendingExport = vm.result?.toString(2).orEmpty()
+                        export.launch("omr-${System.currentTimeMillis()}.json")
+                    },
+                    onDiagnostic = { vm.prepareDiagnostic { diagnosticExport.launch("omr-camera-diagnostic.zip") } })
+                "answers" -> AnswerManagementScreen(vm, onImport = {
+                    import.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                })
+                "history" -> HistoryScreen(vm, onOpen = { file -> vm.openScan(file); route = "grading" })
+                else -> HomeMenu(vm, onSelect = { selection ->
+                    when (selection) {
+                        "grading" -> { vm.pause(); route = "grading-setup" }
+                        "answers" -> { vm.pause(); route = "answers" }
+                        "history" -> { vm.pause(); route = "history" }
                     }
-                    val frozen = vm.capturedPreview
-                    if (frozen != null) Image(frozen.asImageBitmap(), contentDescription = "Ảnh phiếu đã giữ",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.weight(1f).fillMaxWidth().background(Color.Black))
-                    else if (permission && vm.ready) CameraPanel(vm, Modifier.weight(1f))
-                    else Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
-                        Text("Cho phép camera để đọc trực tiếp phiếu trả lời.")
-                        Button(onClick = { request.launch(Manifest.permission.CAMERA) }) { Text("Cho phép camera") }
-                        if (requested) TextButton(onClick = {
-                            context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
-                        }) { Text("Mở cài đặt quyền") }
-                    }
-                    Text(if (frozen == null) "A4 • Đưa máy gần để mép giấy sát khung xanh."
-                         else "Ảnh đã cố định. Bạn không cần giữ điện thoại.",
-                         style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 4.dp))
-                    if (vm.diagnosticStatus.isNotEmpty()) Text(vm.diagnosticStatus, style = MaterialTheme.typography.bodySmall, maxLines = 2)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = vm::readNow, enabled = vm.ready && !vm.busy && !vm.manualPending && permission && frozen == null) { Text(if (vm.manualPending) "Đang giữ ảnh…" else "Chụp ngay") }
-                        OutlinedButton(onClick = { vm.reset() }, enabled = vm.ready && !vm.busy) { Text("Quét lại") }
-                    }
-                    Row {
-                        TextButton(onClick = { vm.prepareDiagnostic { diagnosticExport.launch("omr-camera-diagnostic.zip") } }, enabled = vm.ready && !vm.busy && permission) { Text("Xuất chẩn đoán") }
-                    }
-                }
-                1 -> LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item { ContextFields(vm) }
-                    item { OutlinedTextField(vm.code, { vm.code = it.filter(Char::isDigit).take(16) }, label = { Text("Mã đề (giữ số 0 đầu)") }, singleLine = true, enabled = !vm.busy) }
-                    item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { vm.editKey(false) }, enabled = vm.ready && !vm.busy && vm.exam.isNotBlank() && vm.code.isNotBlank()) { Text("Tạo đáp án") }
-                        OutlinedButton(onClick = { vm.editKey(true) }, enabled = vm.ready && !vm.busy && vm.code.isNotBlank()) { Text("Tải để sửa") }
-                    } }
-                    item { OutlinedButton(onClick = { import.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }, enabled = !vm.busy && vm.ready) { Text("Nhập đáp án JSON từ bản máy tính") } }
-                    item { Text("Đáp án được lưu riêng theo bài kiểm tra, môn, mã đề và định hướng. Không lấy bài làm làm đáp án đúng tự động.") }
-                }
-                2 -> {
-                    val files = remember(tab, vm.result) { vm.history() }
-                    LazyColumn(Modifier.weight(1f)) {
-                        if (files.isEmpty()) item { Text("Chưa có phiếu đã quét.") }
-                        items(files, key = { it.name }) { file ->
-                            TextButton(onClick = { vm.openScan(file); tab = 0 }, enabled = !vm.busy) {
-                                Text("Phiếu • ${java.text.DateFormat.getDateTimeInstance().format(java.util.Date(file.lastModified()))}")
-                            }
-                        }
-                    }
-                }
+                })
             }
         }
     }
@@ -172,11 +162,391 @@ fun ScannerApp(vm: ScannerViewModel = viewModel()) {
 }
 
 @Composable
-fun ContextFields(vm: ScannerViewModel, onChange: () -> Unit = { vm.grade() }) {
+fun AppHeader(vm: ScannerViewModel, route: String, onHome: () -> Unit, onSignOut: () -> Unit) {
+    val titles = mapOf("home" to "Trang chủ", "grading-setup" to "Chuẩn bị chấm", "grading" to "Chấm bài", "answers" to "Quản lý đáp án", "history" to "Lịch sử kết quả")
+    val accountName = vm.profileDisplayName.ifBlank { vm.firebaseUser?.email.orEmpty() }
+    Surface(tonalElevation = 1.dp) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 58.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (route != "home") TextButton(onClick = onHome, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("‹  Trang chủ") }
+            else {
+                Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.primary) {
+                    Text("O", color = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp), style = MaterialTheme.typography.titleMedium)
+                }
+            }
+            Column(Modifier.weight(1f).padding(start = if (route == "home") 10.dp else 8.dp)) {
+                Text(if (route == "home") "OMR Suite" else titles[route].orEmpty(), style = MaterialTheme.typography.titleMedium)
+                if (route == "home") Text("Quản lý chấm thi", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (route == "answers" && accountName.isNotBlank()) {
+                    Text(accountName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (route != "answers") Text(accountName, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            TextButton(onClick = onSignOut) { Text("Thoát") }
+        }
+    }
+}
+
+@Composable
+fun HomeMenu(vm: ScannerViewModel, onSelect: (String) -> Unit) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text("Xin chào, ${vm.profileDisplayName.ifBlank { "giáo viên" }}", style = MaterialTheme.typography.headlineSmall)
+            Text("Bạn muốn thực hiện việc gì?", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+            Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("✓", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleLarge)
+                Column(Modifier.weight(1f).padding(start = 11.dp)) {
+                    Text("Đã đăng nhập", style = MaterialTheme.typography.titleSmall)
+                    Text(if (vm.syncMessage.isBlank()) "Tài khoản đã kết nối với Firebase" else vm.syncMessage,
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        HomeActionCard("01", "Chấm bài", "Quét phiếu, xem điểm và rà soát câu trả lời.", onClick = { onSelect("grading") }, primary = true)
+        HomeActionCard("02", "Quản lý đáp án", "Chọn lớp, môn, bài kiểm tra rồi nhập tay hoặc tải JSON.", onClick = { onSelect("answers") })
+        HomeActionCard("03", "Lịch sử kết quả", "Mở lại các phiếu đã quét trên thiết bị.", onClick = { onSelect("history") })
+    }
+}
+
+@Composable
+fun HomeActionCard(number: String, title: String, description: String, onClick: () -> Unit, primary: Boolean = false) {
+    Card(onClick = onClick, colors = CardDefaults.cardColors(
+        containerColor = if (primary) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+    )) {
+        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Surface(shape = MaterialTheme.shapes.medium,
+                color = if (primary) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant) {
+                Text(number, color = if (primary) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), style = MaterialTheme.typography.labelLarge)
+            }
+            Column(Modifier.weight(1f).padding(horizontal = 13.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text("›", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.headlineSmall)
+        }
+    }
+}
+
+@Composable
+fun FirebaseSetupScreen(message: String) {
+    Column(Modifier.fillMaxSize().padding(28.dp), verticalArrangement = Arrangement.Center) {
+        Text("OMR Suite", style = MaterialTheme.typography.headlineMedium)
+        Text("Cần cấu hình Firebase", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 16.dp))
+        Text("Đặt google-services.json của Firebase vào thư mục app/ rồi đồng bộ Gradle.",
+            modifier = Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (message.isNotBlank()) Text(message, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp))
+    }
+}
+
+@Composable
+fun LoginScreen(vm: ScannerViewModel) {
+    var registering by rememberSaveable { mutableStateOf(false) }
+    var displayName by rememberSaveable { mutableStateOf("") }
+    var email by rememberSaveable { mutableStateOf("") }
+    var password by rememberSaveable { mutableStateOf("") }
+    var confirmPassword by rememberSaveable { mutableStateOf("") }
+    var localError by rememberSaveable { mutableStateOf("") }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp),
+        verticalArrangement = Arrangement.Center) {
+        Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.primaryContainer) {
+            Text("O", color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp), style = MaterialTheme.typography.headlineSmall)
+        }
+        Text(if (registering) "Tạo tài khoản" else "Đăng nhập", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.padding(top = 18.dp))
+        Text(if (registering) "Đăng ký tài khoản giáo viên để gửi yêu cầu cấp quyền." else "Đăng nhập để chấm bài và quản lý đáp án.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 5.dp, bottom = 20.dp))
+        if (registering) OutlinedTextField(displayName, { displayName = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Họ và tên") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Next), singleLine = true)
+        OutlinedTextField(email, { email = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Email") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next), singleLine = true)
+        OutlinedTextField(password, { password = it }, modifier = Modifier.fillMaxWidth().padding(top = 10.dp), label = { Text("Mật khẩu") },
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done), singleLine = true)
+        if (registering) OutlinedTextField(confirmPassword, { confirmPassword = it }, modifier = Modifier.fillMaxWidth().padding(top = 10.dp), label = { Text("Nhập lại mật khẩu") },
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done), singleLine = true)
+        val message = localError.ifBlank { vm.authMessage }
+        if (message.isNotBlank()) Text(message, color = if (message.startsWith("Tài khoản") || message.startsWith("Quyền truy cập chưa") || message.startsWith("Đã gửi")) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+            style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 10.dp))
+        Button(onClick = {
+            localError = ""
+            if (registering && password != confirmPassword) localError = "Mật khẩu xác nhận chưa khớp."
+            else if (registering) vm.register(displayName, email, password)
+            else vm.signIn(email, password)
+        }, enabled = !vm.authBusy && email.isNotBlank() && password.isNotBlank() && (!registering || displayName.isNotBlank()),
+            modifier = Modifier.fillMaxWidth().padding(top = 18.dp)) {
+            Text(if (vm.authBusy) "Đang xử lý…" else if (registering) "Tạo tài khoản" else "Đăng nhập")
+        }
+        if (!registering) TextButton(onClick = { vm.resetPassword(email) }, enabled = !vm.authBusy && email.isNotBlank(), modifier = Modifier.align(Alignment.CenterHorizontally)) {
+            Text("Quên mật khẩu?")
+        }
+        TextButton(onClick = { registering = !registering; localError = ""; vm.clearAuthMessage() }, enabled = !vm.authBusy,
+            modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 5.dp)) {
+            Text(if (registering) "Đã có tài khoản? Đăng nhập" else "Chưa có tài khoản? Đăng ký")
+        }
+        if (registering) Text("Tài khoản mới cần được quản trị viên gán trường và vai trò trước khi truy cập dữ liệu.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+fun RegistrationPendingScreen(vm: ScannerViewModel) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp),
+        verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("Đang chờ cấp quyền", style = MaterialTheme.typography.headlineMedium)
+        Text(vm.profileDisplayName.ifBlank { vm.firebaseUser?.email.orEmpty() },
+            style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp))
+        Text(vm.authMessage.ifBlank { "Quản trị viên cần gán trường và vai trò trước khi bạn truy cập dữ liệu." },
+            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 12.dp))
+        Button(onClick = { vm.refreshAccess() }, enabled = !vm.authBusy, modifier = Modifier.fillMaxWidth().padding(top = 20.dp)) {
+            Text(if (vm.authBusy) "Đang kiểm tra…" else "Kiểm tra quyền truy cập")
+        }
+        TextButton(onClick = { vm.signOut() }) { Text("Đăng xuất") }
+    }
+}
+
+@Composable
+fun ContextSelector(vm: ScannerViewModel, title: String = "Ngữ cảnh bài thi") {
+    Card {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                if (vm.syncMessage.isNotBlank()) Text(vm.syncMessage, style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            }
+            ExamContextFields(vm)
+        }
+    }
+}
+
+@Composable
+internal fun ExamContextFields(vm: ScannerViewModel, groupClassWithYear: Boolean = false) {
+    val enabled = !vm.busy
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(vm.exam, { vm.exam = it; onChange() }, label = { Text("Bài kiểm tra") }, singleLine = true, enabled = !vm.busy, modifier = Modifier.fillMaxWidth())
-        ChoiceMenu(vm.subject, subjects, !vm.busy) { vm.subject = it; onChange() }
-        if (vm.subject == "Tin học") ChoiceMenu(vm.track, listOf("Khoa học máy tính", "Tin học ứng dụng"), !vm.busy) { vm.track = it; onChange() }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            RemoteChoiceMenu("Năm học", vm.academicYearId, vm.yearOptions, enabled, vm::selectYear,
+                Modifier.weight(if (groupClassWithYear) 1.3f else 1f))
+            RemoteChoiceMenu("Khối", vm.gradeId, vm.gradeOptions, enabled, vm::selectGrade,
+                Modifier.weight(if (groupClassWithYear) .72f else 1f))
+            if (groupClassWithYear) {
+                RemoteChoiceMenu("Lớp", vm.classId, vm.classOptions, enabled, vm::selectClass, Modifier.weight(1f))
+            }
+        }
+        if (!groupClassWithYear) {
+            RemoteChoiceMenu("Lớp", vm.classId, vm.classOptions, enabled, vm::selectClass, Modifier.fillMaxWidth())
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StringChoiceMenu("Môn", vm.subject, subjects, enabled, vm::selectSubject, Modifier.weight(1f))
+            RemoteChoiceMenu("Bài kiểm tra", vm.examId, vm.examOptions, enabled, vm::selectExam, Modifier.weight(1.35f))
+        }
+        if (vm.subject == "Tin học") {
+            StringChoiceMenu("Định hướng", vm.track, listOf("Khoa học máy tính", "Tin học ứng dụng"),
+                enabled, { vm.track = it }, Modifier.fillMaxWidth())
+        }
+    }
+}
+
+@Composable
+fun RemoteChoiceMenu(label: String, selectedId: String, options: List<RemoteOption>, enabled: Boolean, onSelect: (String) -> Unit, modifier: Modifier = Modifier) {
+    var expanded by remember { mutableStateOf(false) }
+    val selected = options.find { it.id == selectedId }?.name
+    Column(modifier) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Box(Modifier.fillMaxWidth().padding(top = 3.dp)) {
+            OutlinedButton(onClick = { expanded = true }, enabled = enabled && options.isNotEmpty(), modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)) {
+                Text(selected ?: "Chưa có dữ liệu", modifier = Modifier.weight(1f), maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                Text("⌄", style = MaterialTheme.typography.labelLarge)
+            }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                options.forEach { item -> DropdownMenuItem(text = { Text(item.name) }, onClick = { expanded = false; onSelect(item.id) }) }
+            }
+        }
+    }
+}
+
+@Composable
+fun StringChoiceMenu(label: String, value: String, options: List<String>, enabled: Boolean, onSelect: (String) -> Unit, modifier: Modifier = Modifier) {
+    var expanded by remember { mutableStateOf(false) }
+    Column(modifier) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Box(Modifier.fillMaxWidth().padding(top = 3.dp)) {
+            OutlinedButton(onClick = { expanded = true }, enabled = enabled, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)) {
+                Text(value, modifier = Modifier.weight(1f), maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                Text("⌄", style = MaterialTheme.typography.labelLarge)
+            }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                options.forEach { item -> DropdownMenuItem(text = { Text(item) }, onClick = { expanded = false; onSelect(item) }) }
+            }
+        }
+    }
+}
+
+@Composable
+fun GradingSetupScreen(vm: ScannerViewModel, onStart: () -> Unit) {
+    LaunchedEffect(vm.schoolId, vm.academicYearId, vm.gradeId, vm.classId, vm.subject, vm.examId) {
+        vm.loadAnswerKeys()
+    }
+    val selected = vm.answerKeyOptions.firstOrNull { it.optString("_document_id") == vm.selectedAnswerKeyId }
+    val options = vm.answerKeyOptions.map(::answerKeyOptionLabel)
+    val canStart = vm.ready && !vm.busy && vm.answerContextOrNull() != null && selected != null
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Chuẩn bị phiên chấm", style = MaterialTheme.typography.headlineSmall)
+            Text("Chọn đúng lớp và mã đề trên phiếu trước khi mở camera.",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        ContextSelector(vm, title = "01  Ngữ cảnh bài thi")
+        Card {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.primaryContainer) {
+                        Text("02", modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Column(Modifier.weight(1f).padding(start = 11.dp)) {
+                        Text("Mã đề cần chấm", style = MaterialTheme.typography.titleMedium)
+                        Text("Danh sách lấy từ các mã đề đã tạo và đồng bộ lên hệ thống.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    TextButton(onClick = vm::loadAnswerKeys, enabled = !vm.busy && !vm.answerKeysLoading && vm.answerContextOrNull() != null,
+                        contentPadding = PaddingValues(horizontal = 4.dp)) {
+                        Text(if (vm.answerKeysLoading) "Đang tải" else "Tải lại")
+                    }
+                }
+                var expanded by remember { mutableStateOf(false) }
+                val selectedLabel = selected?.let(::answerKeyOptionLabel)
+                Box {
+                    OutlinedButton(onClick = { expanded = true },
+                        enabled = !vm.busy && !vm.answerKeysLoading && options.isNotEmpty(),
+                        modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)) {
+                        Text(selectedLabel ?: when {
+                            vm.answerKeysLoading -> "Đang tải mã đề…"
+                            options.isEmpty() -> "Chưa có mã đề trong bài thi này"
+                            else -> "Chọn mã đề"
+                        }, modifier = Modifier.weight(1f), maxLines = 1)
+                        Text("⌄", style = MaterialTheme.typography.titleMedium)
+                    }
+                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                        vm.answerKeyOptions.forEach { key ->
+                            DropdownMenuItem(text = { Text(answerKeyOptionLabel(key)) }, onClick = {
+                                expanded = false
+                                vm.selectAnswerKey(key.optString("_document_id"))
+                            })
+                        }
+                    }
+                }
+                if (vm.answerKeysLoading) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                } else if (options.isEmpty()) {
+                    Text("Không tìm thấy đáp án. Hãy kiểm tra lại khối, lớp, môn và bài kiểm tra hoặc tạo mã đề trong mục Quản lý đáp án.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (selected != null) {
+                    Text("Phiếu được quét phải có mã ${selected.optString("code")}. App sẽ đối chiếu mã này trước khi tính điểm.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                }
+                Button(onClick = onStart, enabled = canStart, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                    Text("Mở camera chấm bài")
+                }
+                if (!canStart && !vm.answerKeysLoading && options.isNotEmpty() && selected == null) {
+                    Text("Chọn mã đề để tiếp tục.", style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun GradingScreen(vm: ScannerViewModel, permission: Boolean, requested: Boolean,
+                  request: androidx.activity.result.ActivityResultLauncher<String>, context: android.content.Context,
+                  onSetup: () -> Unit, onExport: () -> Unit, onDiagnostic: () -> Unit) {
+    val screenModifier = Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 4.dp)
+    if (vm.result != null) {
+        BoxWithConstraints(screenModifier) {
+            val imageHeight = maxHeight * .66f
+            ResultPanel(vm, imageHeight, onSetup, onExport)
+        }
+        return
+    }
+
+    val selectedKey = vm.answerKeyOptions.firstOrNull { it.optString("_document_id") == vm.selectedAnswerKeyId }
+    val selectedLabel = selectedKey?.let(::answerKeyOptionLabel) ?: "Mã đề chưa chọn"
+    val contextLine = listOf(selectedLabel, vm.gradeName, vm.className, vm.subject, vm.exam)
+        .filter { it.isNotBlank() }.joinToString(" · ")
+    val sheetNames = mapOf("current" to "Mẫu phiếu hiện tại", "cv1239" to "THPT CV 1239 · 4 số")
+    val cameraReady = vm.ready && !vm.busy
+    val frozen = vm.capturedPreview
+
+    Column(screenModifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(contextLine, modifier = Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (frozen != null) {
+            Image(frozen.asImageBitmap(), contentDescription = "Ảnh phiếu đã giữ", contentScale = ContentScale.Fit,
+                modifier = Modifier.weight(1f).fillMaxWidth().background(Color.Black))
+        } else if (permission && vm.ready) {
+            CameraPanel(vm, Modifier.weight(1f).fillMaxWidth())
+        } else {
+            Column(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("Cho phép camera để đọc trực tiếp phiếu trả lời.")
+                Button(onClick = { request.launch(Manifest.permission.CAMERA) }) { Text("Cho phép camera") }
+                if (requested) TextButton(onClick = {
+                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+                }) { Text("Mở cài đặt quyền") }
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(if (frozen == null) "A4 • Căn mép giấy theo khung xanh." else "Ảnh đã cố định.",
+                style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+            TextButton(onClick = onDiagnostic, enabled = cameraReady && permission,
+                contentPadding = PaddingValues(horizontal = 6.dp)) { Text("Chẩn đoán") }
+        }
+        if (vm.diagnosticStatus.isNotEmpty()) Text(vm.diagnosticStatus, modifier = Modifier.padding(horizontal = 4.dp),
+            style = MaterialTheme.typography.bodySmall, maxLines = 2)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = vm::readNow, enabled = cameraReady && !vm.manualPending && permission && frozen == null && vm.answerContextOrNull() != null && selectedKey != null,
+                modifier = Modifier.weight(1f).heightIn(min = 50.dp)) { Text(if (vm.manualPending) "Đang giữ ảnh…" else "Chụp phiếu") }
+            OutlinedButton(onClick = vm::reset, enabled = cameraReady) { Text("Quét lại") }
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.weight(1f)) {
+                ChoiceMenu(sheetNames[vm.sheetTemplate] ?: sheetNames.getValue("current"), sheetNames.values.toList(), cameraReady) { name ->
+                    vm.selectSheetTemplate(sheetNames.entries.first { it.value == name }.key)
+                }
+            }
+            TextButton(onClick = onSetup, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                Text(if (selectedKey == null) "Chọn mã đề" else "Đổi lựa chọn")
+            }
+        }
+    }
+}
+
+private fun answerKeyOptionLabel(key: JSONObject): String {
+    val code = key.optString("code")
+    val track = key.optString("track")
+    return if (key.optString("subject") == "Tin học" && track.isNotBlank()) "Mã $code • $track" else "Mã $code"
+}
+
+@Composable
+fun HistoryScreen(vm: ScannerViewModel, onOpen: (java.io.File) -> Unit) {
+    val files = remember(vm.result) { vm.history() }
+    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        item { Text("Phiếu đã quét", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 8.dp)) }
+        if (files.isEmpty()) item { Text("Chưa có phiếu đã quét.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        items(files, key = { it.name }) { file ->
+            Card {
+                TextButton(onClick = { onOpen(file) }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
+                    Text("Phiếu • ${java.text.DateFormat.getDateTimeInstance().format(java.util.Date(file.lastModified()))}", modifier = Modifier.weight(1f))
+                    Text("Mở")
+                }
+            }
+        }
     }
 }
 
@@ -311,84 +681,102 @@ fun A4GuideFrame(vm: ScannerViewModel) {
 }
 
 
-private fun displayDecision(data: JSONObject, field: String): String {
-    val status = data.optString("status", "missing")
-    val label = mapOf("ok" to "rõ", "blank" to "trống", "multiple" to "tô nhiều", "ambiguous" to "chưa rõ", "invalid" to "không hợp lệ", "missing" to "thiếu dữ liệu")[status] ?: status
-    val value = if (data.isNull(field)) "—" else data.optString(field, "—").replace("Dung", "Đ").replace("Sai", "S")
-    return "$value ($label)" + if (data.optString("source") == "manual") " • nhập tay" else ""
-}
-
 @Composable
-fun ResultPanel(vm: ScannerViewModel, modifier: Modifier, onExport: () -> Unit) {
+private fun ResultPanel(vm: ScannerViewModel, imageHeight: Dp, onSetup: () -> Unit, onExport: () -> Unit) {
     val result = vm.result ?: return
     var showGrid by remember { mutableStateOf(false) }
     var showOriginal by remember { mutableStateOf(false) }
-    var editing by remember { mutableStateOf<Pair<String, String>?>(null) }
-    val student = result.getJSONObject("student")
-    LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item {
-            Text("SBD: ${displayDecision(student.getJSONObject("so_bao_danh"), "value")}")
-            Text("Mã đề: ${displayDecision(student.getJSONObject("ma_de"), "value")}")
-            if (result.getJSONObject("quality").optString("overall_status") != "ok")
-                Text("CẦN RÀ SOÁT • Mẫu hiện tại là mẫu thử nghiệm; đối chiếu phiếu trước khi dùng điểm.", color = MaterialTheme.colorScheme.error)
-        }
-        item { ContextFields(vm) { vm.grade() } }
-        item {
-            val grade = result.optJSONObject("grading")
-            if (grade == null) Text("Chưa chấm điểm.")
-            else if (grade.optString("status") == "unavailable") Text(grade.optString("message"))
-            else {
-                Text(if (grade.isNull("score")) "Điểm tạm: ${grade.optDouble("score_min")} – ${grade.optDouble("score_max")} / 10"
-                    else "Điểm: ${grade.optDouble("score")} / 10", style = MaterialTheme.typography.titleLarge)
-                val sections = grade.getJSONObject("sections")
-                listOf("phan_1", "phan_2", "phan_3").forEachIndexed { index, name ->
-                    val s = sections.getJSONObject(name)
-                    Text("Phần ${index + 1}: ${s.getDouble("score_min")} – ${s.getDouble("score_max")} / ${s.getDouble("maximum")}")
+    var reviewing by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val originalPath = vm.gridPath?.removeSuffix("_grid.png")?.plus(".png")
+    val gradedPath = result.optString("graded_image_path")
+    val imagePath = gradedPath.ifBlank { originalPath.orEmpty() }
+    val grading = result.optJSONObject("grading")
+    val revision = grading?.optString("graded_at").orEmpty()
+    val review = result.optJSONArray("review_questions")
+    val unavailable = grading?.takeIf { it.optString("status") == "unavailable" }?.optString("message")
+
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        GradedImageCard(imagePath, revision, gradedPath.isNotBlank(),
+            modifier = Modifier.fillMaxWidth().height(imageHeight), onClick = { showGrid = true })
+        LazyColumn(Modifier.fillMaxWidth().weight(1f),
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (review != null && review.length() > 0) {
+                item {
+                    Text("Câu cần xác nhận", style = MaterialTheme.typography.titleMedium)
+                }
+                items(review.length(), key = { index ->
+                    val question = review.getJSONObject(index)
+                    question.getString("section") + ":" + question.getString("question")
+                }) { index ->
+                    val item = review.getJSONObject(index)
+                    val section = item.getString("section")
+                    val question = item.getString("question")
+                    val unclear = item.getJSONArray("fields")
+                    val fields = List(unclear.length()) { unclear.getString(it) }
+                    val key = section to question
+                    AnswerReviewCard(vm, section, question, fields, reviewing == key,
+                        onToggle = { reviewing = if (reviewing == key) null else key },
+                        onConfirmed = { reviewing = null })
+                }
+            }
+            if (!unavailable.isNullOrBlank()) item {
+                Text(unavailable, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+            if (vm.syncMessage.isNotBlank() && vm.syncMessage != unavailable) item {
+                Text(vm.syncMessage, style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            item {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(onClick = { showGrid = true }, enabled = imagePath.isNotBlank(),
+                        modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 4.dp)) { Text("Phóng to ảnh") }
+                    TextButton(onClick = { showOriginal = true }, enabled = originalPath != null,
+                        modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 4.dp)) { Text("Ảnh gốc") }
+                }
+            }
+            item {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = onExport, enabled = !vm.busy, modifier = Modifier.weight(1f)) { Text("Xuất JSON") }
+                    OutlinedButton(onClick = onSetup, enabled = !vm.busy, modifier = Modifier.weight(1f)) { Text("Đổi lựa chọn") }
                 }
             }
         }
-        item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = vm::reset, enabled = !vm.busy) { Text("Phiếu tiếp") }
-            OutlinedButton(onClick = onExport, enabled = !vm.busy) { Text("Xuất JSON") }
-        } }
-        item { Row {
-            TextButton(onClick = vm::grade, enabled = !vm.busy) { Text("Chấm lại") }
-            TextButton(onClick = { showGrid = true }, enabled = !vm.busy) { Text("Xem ảnh chấm điểm") }
-        } }
-        item { Text("Ảnh: xanh = đúng, đỏ = sai, cam = chưa rõ, xám = chưa có đáp án.", style = MaterialTheme.typography.bodySmall) }
-        item { TextButton(onClick = { showOriginal = true }) { Text("Xem khung hình gốc đã đọc") } }
-        listOf("phan_1", "phan_2", "phan_3").forEachIndexed { index, section ->
-            item { Text("Phần ${index + 1}", style = MaterialTheme.typography.titleLarge) }
-            val part = result.getJSONObject(section)
-            items(part.keys().asSequence().toList().sortedBy { it.toInt() }) { q ->
-                val decision = part.getJSONObject(q)
-                Text("Câu $q: " + if (section == "phan_2") listOf("a", "b", "c", "d").joinToString("   ") {
-                    "$it: ${displayDecision(decision.getJSONObject(it), "answer")}"
-                } else displayDecision(decision, if (section == "phan_3") "value" else "answer"))
-                val editable = if (section == "phan_2") "abcd".any {
-                    val d = decision.getJSONObject(it.toString())
-                    d.optString("status") != "ok" || d.optString("source") == "manual"
-                } else decision.optString("status") != "ok" || decision.optString("source") == "manual"
-                if (editable) TextButton(onClick = { editing = section to q }, enabled = !vm.busy) {
-                    Text("Nhập tay bài làm")
-                }
-                val details = result.optJSONObject("grading")?.optJSONArray("details")
-                if (details != null) for (i in 0 until details.length()) {
-                    val detail = details.getJSONObject(i)
-                    if (detail.optString("section") == section && detail.optString("question") == q) {
-                        val expected = if (section == "phan_2") {
-                            val statements = detail.getJSONObject("statements")
-                            listOf("a", "b", "c", "d").joinToString(" ") { "$it: ${statements.getJSONObject(it).getString("expected")}" }
-                        } else detail.optString("expected")
-                        Text("Đáp án: ${expected.replace("Dung", "Đ").replace("Sai", "S")} • Điểm ${detail.optDouble("score_min")} – ${detail.optDouble("score_max")}", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            Button(onClick = vm::reset, enabled = !vm.busy, modifier = Modifier.weight(1f)) { Text("Phiếu tiếp") }
+            OutlinedButton(onClick = vm::grade, enabled = !vm.busy, modifier = Modifier.weight(1f)) { Text("Chấm lại") }
         }
     }
-    editing?.let { (section, q) -> AnswerCorrectionDialog(vm, section, q) { editing = null } }
-    if (showGrid && vm.gridPath != null) GridPreview(result.optString("graded_image_path").ifBlank { vm.gridPath!! }, result.toString()) { showGrid = false }
-    if (showOriginal && vm.gridPath != null) GridPreview(vm.gridPath!!.removeSuffix("_grid.png") + ".png") { showOriginal = false }
+    if (showGrid && imagePath.isNotBlank()) GridPreview(imagePath, revision) { showGrid = false }
+    if (showOriginal && originalPath != null) GridPreview(originalPath) { showOriginal = false }
+}
+
+@Composable
+private fun GradedImageCard(path: String, revision: String, isGraded: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val decoded by produceState<Pair<android.graphics.Bitmap?, Boolean>>(null to path.isNotBlank(), path, revision) {
+        value = if (path.isBlank()) null to false else {
+            withContext(Dispatchers.IO) { decodePreviewBitmap(path) } to false
+        }
+    }
+    Card(onClick = onClick, enabled = path.isNotBlank(), modifier = modifier) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            val bitmap = decoded.first
+            if (bitmap != null) Image(bitmap.asImageBitmap(),
+                if (isGraded) "Phiếu đã chấm với đáp án được đánh dấu" else "Ảnh phiếu",
+                Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            else Text(if (decoded.second) "Đang tải ảnh phiếu…" else "Chưa có ảnh phiếu để hiển thị.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+private fun decodePreviewBitmap(path: String): android.graphics.Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > 1400) sample *= 2
+    return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
 }
 
 @Composable
@@ -403,7 +791,7 @@ fun GridPreview(path: String, revision: String = "", dismiss: () -> Unit) {
             Column {
                 TextButton(onClick = dismiss) { Text("Đóng • Chụm hai ngón để phóng to, kéo để xem") }
                 bitmap?.let { image ->
-                    Image(image.asImageBitmap(), "Lưới các ô nhận diện trên phiếu", Modifier.fillMaxSize()
+                    Image(image.asImageBitmap(), "Ảnh phiếu với đáp án đã được đánh dấu", Modifier.fillMaxSize()
                         .pointerInput(Unit) { detectTransformGestures { _, pan, zoom, _ -> scale = (scale * zoom).coerceIn(1f, 6f); x += pan.x; y += pan.y } }
                         .graphicsLayer(scaleX = scale, scaleY = scale, translationX = x, translationY = y))
                 }

@@ -22,7 +22,8 @@ from .grid_registration import register_grids
 logger = logging.getLogger(__name__)
 
 
-def process_exam_sheet(image_path: str | np.ndarray, template_path: str, debug: bool = False, corners: np.ndarray = None):
+def process_exam_sheet(image_path: str | np.ndarray, template_path: str, debug: bool = False,
+                       corners: np.ndarray = None, *, grid_overlay: bool = False):
     """Return (JSON-serializable result, dict[str, ndarray] debug images).
 
     Expected input/geometry failures become structured errors; no answers are
@@ -32,7 +33,7 @@ def process_exam_sheet(image_path: str | np.ndarray, template_path: str, debug: 
     artifacts, quality = {}, {}
     result = {'status': 'error', 'quality': quality}
     try:
-        # Camera callers pass an in-memory BGR frame; desktop paths stay supported.
+        # Camera callers can pass an in-memory luminance frame.
         image = image_path if isinstance(image_path, np.ndarray) else read_image(image_path)
         if debug:
             artifacts['01_original'] = image.copy()
@@ -149,6 +150,7 @@ def process_exam_sheet(image_path: str | np.ndarray, template_path: str, debug: 
         if debug:
             artifacts['11_bubbles_overlay'] = draw_template(warped, scoring_template, decisions)
             artifacts['12_result_overlay'] = draw_result(warped, scoring_template, decisions, result)
+        if debug or grid_overlay:
             artifacts['13_grid_overlay'] = draw_grid(warped, scoring_template, decisions)
     except OMRError as exc:
         logger.error("%s: %s", exc.code, exc)

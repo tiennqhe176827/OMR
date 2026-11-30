@@ -1,5 +1,13 @@
 # OMR Android — Jetpack Compose + CameraX
 
+## Web quản lý đáp án và đăng nhập Firebase
+
+Ứng dụng có trang chủ sau đăng nhập với các mục **Chấm bài**, **Quản lý đáp án** và **Lịch sử kết quả**. Dự án web React nằm riêng ở thư mục ngang hàng `../ORM-WEB/`; dữ liệu đáp án được phân cấp theo năm học → khối → lớp → môn → bài kiểm tra → mã đề. App tải đáp án theo đúng ngữ cảnh này, lưu bản cục bộ để tiếp tục chấm khi ngoại tuyến, và ghim điểm ở đầu màn kết quả.
+
+Thiết lập Firebase theo [FIREBASE_SETUP.md](FIREBASE_SETUP.md). Web cần `../ORM-WEB/.env.local`; Android cần `app/google-services.json`. Cấu hình mẫu và Firestore Security Rules nằm trong thư mục gốc của dự án Android. Tài khoản giáo viên và liên kết `users/{uid}` với trường được quản trị viên cấp qua Firebase Console.
+
+Chạy từ thư mục Android bằng `cd ..\ORM-WEB`, sau đó `npm install` và `npm run dev`.
+
 ## Bản 1.17 — thêm mẫu THPT CV 1239 mã đề 4 số
 
 Chọn **THPT CV 1239 • mã đề 4 số** trong màn hình Quét phiếu trước khi chụp. App nhớ mẫu đã chọn; đổi mẫu hủy lượt nhận diện và đếm ngược cũ. Mẫu cũ vẫn có trong danh sách. Mẫu mới đo từ trang đầu PDF trắng: 8 cột SBD, 4 cột mã đề, 40 câu Phần I, 8 câu x 4 ý Phần II, 6 câu x 4 cột Phần III; 602 ô và 6 marker phụ. Trang sau là hướng dẫn, không dùng để quét.

@@ -34,7 +34,7 @@ def numeric(value):
     return Decimal(value.strip().replace(',', '.'))
 
 
-def identity(exam, subject, code, track=''):
+def identity(exam, subject, code, track='', school_id='', academic_year_id='', grade_id='', class_id='', exam_id=''):
     if not isinstance(exam, str) or not exam.strip():
         raise ValueError('Hãy nhập tên bài kiểm tra / kỳ thi.')
     if subject not in PROFILES:
@@ -43,7 +43,11 @@ def identity(exam, subject, code, track=''):
         raise ValueError('Mã đề phải là chuỗi chữ số; giữ nguyên số 0 đầu mã.')
     if subject == 'Tin học' and track not in TRACKS:
         raise ValueError('Chọn định hướng Tin học trước khi lưu hoặc chấm.')
-    return (exam.strip(), subject, code, track if subject == 'Tin học' else '')
+    context = (school_id, academic_year_id, grade_id, class_id, exam_id)
+    if any(context) and any(not isinstance(value, str) or not value.strip() for value in context):
+        raise ValueError('Đáp án có ngữ cảnh lớp học chưa đầy đủ.')
+    legacy = (exam.strip(), subject, code, track if subject == 'Tin học' else '')
+    return (*context, *legacy) if any(context) else legacy
 
 
 def validate_key(data):
@@ -51,7 +55,14 @@ def validate_key(data):
         raise ValueError('Định dạng đáp án không được hỗ trợ.')
     key = deepcopy(data)
     key['exam'], key['subject'], key['code'], key['track'] = identity(
-        key.get('exam'), key.get('subject'), key.get('code'), key.get('track', ''))
+        key.get('exam'), key.get('subject'), key.get('code'), key.get('track', ''),
+        key.get('school_id', ''), key.get('academic_year_id', ''), key.get('grade_id', ''),
+        key.get('class_id', ''), key.get('exam_id', ''))[-4:]
+    if any(key.get(field) for field in ('school_id', 'academic_year_id', 'grade_id', 'class_id', 'exam_id')):
+        for field in ('school_id', 'academic_year_id', 'grade_id', 'class_id', 'exam_id'):
+            value = key.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError('Đáp án có ngữ cảnh lớp học chưa đầy đủ.')
     n1, n2, n3, _ = PROFILES[key['subject']]
     questions = key.get('tf_questions')
     limit = 6 if key['subject'] == 'Tin học' else n2
@@ -86,17 +97,20 @@ class AnswerKeyStore:
     def __init__(self, directory):
         self.directory = Path(directory)
 
-    def path(self, exam, subject, code, track=''):
-        ident = identity(exam, subject, code, track)
+    def path(self, exam, subject, code, track='', school_id='', academic_year_id='', grade_id='', class_id='', exam_id=''):
+        ident = identity(exam, subject, code, track, school_id, academic_year_id, grade_id, class_id, exam_id)
         digest = hashlib.sha256(json.dumps(ident, ensure_ascii=False).encode('utf-8')).hexdigest()
         return self.directory/f'{digest}.json'
 
-    def load(self, exam, subject, code, track=''):
-        path = self.path(exam, subject, code, track)
+    def load(self, exam, subject, code, track='', school_id='', academic_year_id='', grade_id='', class_id='', exam_id=''):
+        path = self.path(exam, subject, code, track, school_id, academic_year_id, grade_id, class_id, exam_id)
         if not path.exists():
             return None
         key = validate_key(json.loads(path.read_text(encoding='utf-8')))
-        if identity(key['exam'], key['subject'], key['code'], key['track']) != identity(exam, subject, code, track):
+        if identity(key['exam'], key['subject'], key['code'], key['track'],
+                    key.get('school_id', ''), key.get('academic_year_id', ''), key.get('grade_id', ''),
+                    key.get('class_id', ''), key.get('exam_id', '')) != identity(
+                    exam, subject, code, track, school_id, academic_year_id, grade_id, class_id, exam_id):
             raise ValueError('Nội dung file đáp án không khớp tên lưu trữ.')
         return key
 
@@ -107,12 +121,32 @@ class AnswerKeyStore:
 
     def save(self, data, expected_revision=None):
         key = validate_key(data)
-        path = self.path(key['exam'], key['subject'], key['code'], key['track'])
-        current = self.load(key['exam'], key['subject'], key['code'], key['track'])
+        context = tuple(key.get(field, '') for field in ('school_id', 'academic_year_id', 'grade_id', 'class_id', 'exam_id'))
+        path = self.path(key['exam'], key['subject'], key['code'], key['track'], *context)
+        current = self.load(key['exam'], key['subject'], key['code'], key['track'], *context)
         if current and current.get('revision') != expected_revision:
             raise ValueError('Mã đề đã tồn tại hoặc vừa được sửa. Hãy tải lại đáp án trước khi cập nhật.')
         key['revision'] = (current.get('revision', 0) if current else 0) + 1
         key['updated_at'] = datetime.now(timezone.utc).isoformat()
+        self.directory.mkdir(parents=True, exist_ok=True)
+        fd, temp = tempfile.mkstemp(dir=self.directory, suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(key, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, path)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+        return key
+
+    def cache(self, data):
+        """Persist a validated remote snapshot without changing its server revision."""
+        key = validate_key(data)
+        path = self.path(key['exam'], key['subject'], key['code'], key['track'],
+                         key.get('school_id', ''), key.get('academic_year_id', ''), key.get('grade_id', ''),
+                         key.get('class_id', ''), key.get('exam_id', ''))
         self.directory.mkdir(parents=True, exist_ok=True)
         fd, temp = tempfile.mkstemp(dir=self.directory, suffix='.tmp')
         try:
@@ -196,13 +230,13 @@ def grade(result, data):
             'ignored_questions': {s: sorted(set(result.get(s, {}))-set(key[s])) for s in sections}}
 
 
-def grade_with_store(result, store, exam, subject, track=''):
+def grade_with_store(result, store, exam, subject, track='', school_id='', academic_year_id='', grade_id='', class_id='', exam_id=''):
     if result.get('status') != 'ok':
         raise ValueError('Phiếu chưa đọc thành công.')
     code = result.get('student', {}).get('ma_de', {})
     if code.get('status') != 'ok' or not code.get('value'):
         raise ValueError('Chưa đọc rõ mã đề. Kiểm tra vùng mã đề trên ảnh.')
-    key = store.load(exam, subject, code['value'], track)
+    key = store.load(exam, subject, code['value'], track, school_id, academic_year_id, grade_id, class_id, exam_id)
     if key is None:
         raise ValueError(f'Chưa lưu đáp án {subject} — mã {code["value"]} trong bài “{exam}”.')
     return grade(result, key)

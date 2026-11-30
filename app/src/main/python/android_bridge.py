@@ -10,6 +10,7 @@ from omr.marker_detection import detect_markers, select_corner_markers
 from omr.quality import assess_quality
 from omr.pipeline import process_exam_sheet
 from omr.grading import AnswerKeyStore, PROFILES, grade_with_store, numeric
+from omr.visualization import answer_needs_review, short_answer_columns, short_answer_symbols
 from camera_tracker import SheetTracker
 
 TEMPLATE = str(Path(__file__).parent / 'templates/real_sheet_experimental.json')
@@ -99,7 +100,7 @@ class Scanner:
         if self.captured_report is not None:
             return dumps(self.captured_report)
         began = time.perf_counter()
-        report = json.loads(self._detect_only(data, width, height, rotation, capture_timestamp_ns))
+        report = self._detect_only(data, width, height, rotation, capture_timestamp_ns)
         automatic_ready = self._automatic_capture_ready(report, capture_timestamp_ns)
         if (automatic_ready or manual) and self.last_frame is not None:
             self.captured_frame = self.last_frame
@@ -127,16 +128,15 @@ class Scanner:
     def analyze_captured(self):
         if self.captured_frame is None:
             raise ValueError('Chưa giữ được ảnh camera.')
-        return self._run_omr(cv2.cvtColor(self.captured_frame, cv2.COLOR_GRAY2BGR),
+        return self._run_omr(self.captured_frame,
                              manual=self.capture_info.get('trigger') == 'manual')
 
     def detect_only(self, data, width, height, rotation, capture_timestamp_ns=None):
         """Find a paper outline or its four markers in the live Y frame.
         observe_and_capture applies the stabilization wait before retaining pixels.
         """
-        payload = self._detect_only(data, width, height, rotation, capture_timestamp_ns)
-        self.last_report = json.loads(payload)
-        return payload
+        self.last_report = self._detect_only(data, width, height, rotation, capture_timestamp_ns)
+        return dumps(self.last_report)
 
     def analyze_file(self, file_path, manual=False):
         """Nhận ảnh tĩnh đã chụp (JPEG), chạy toàn bộ OMR pipeline.
@@ -152,28 +152,22 @@ class Scanner:
         """Fallback: xử lý OMR trên last_frame nếu không có ImageCapture."""
         if self.last_frame is None:
             return dumps({'state': 'searching', 'message': 'Không có frame.'})
-        frame = self.last_frame
-        if frame.ndim == 2:
-            frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-        return self._run_omr(frame, manual=manual)
+        return self._run_omr(self.last_frame, manual=manual)
 
     # Legacy: giữ lại để không break các test cũ
     def analyze(self, data, width, height, rotation, manual=False):
-        payload = self._analyze(data, width, height, rotation, manual)
-        self.last_report = json.loads(payload)
-        return payload
+        return self.detect_only(data, width, height, rotation)
 
     def _detect_only(self, data, width, height, rotation, capture_timestamp_ns=None):
         if self.done:
-            return dumps({'state': 'done'})
+            return {'state': 'done'}
         gray = camera_image(data, width, height, rotation)
         self.last_frame = gray
-        report = self.tracker.observe(gray, capture_timestamp_ns)
-        return dumps(report)
+        return self.tracker.observe(gray, capture_timestamp_ns)
 
     def _run_omr(self, image, manual=False):
-        """Chạy toàn bộ pipeline OMR trên ảnh tĩnh BGR. Trả về JSON result."""
-        result, artifacts = process_exam_sheet(image, self.template_path, debug=True)
+        """Run recognition and keep only the diagnostic grid used by the app."""
+        result, artifacts = process_exam_sheet(image, self.template_path, grid_overlay=True)
         if result['status'] != 'ok':
             failure = {
                 'state': 'searching',
@@ -202,8 +196,6 @@ class Scanner:
         grid_path = scan_dir / f'{stamp}_grid.png'
         image_path = scan_dir / f'{stamp}.png'
         for path, frame in ((image_path, image), (grid_path, artifacts.get('13_grid_overlay', image))):
-            if frame.ndim == 2:
-                frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
             ok, encoded = cv2.imencode('.png', frame)
             if ok:
                 path.write_bytes(encoded.tobytes())
@@ -211,12 +203,6 @@ class Scanner:
         self.done = True
         self.last_report = {'state': 'result', 'capture_id': stamp}
         return dumps({'state': 'result', 'result': result, 'grid_path': str(grid_path)})
-
-    # _analyze giữ lại cho legacy / fallback
-    def _analyze(self, data, width, height, rotation, manual=False):
-        payload = self._detect_only(data, width, height, rotation)
-        return payload
-
 
     def diagnostic(self, device_json='{}'):
         frame = self.failure_frame if self.failure_frame is not None else self.last_frame
@@ -251,26 +237,53 @@ class Scanner:
                 archive.writestr(name, encoded.tobytes())
         return str(destination)
 
-def key_skeleton(exam, subject, code, track):
+def key_skeleton(exam, subject, code, track, context_json='{}'):
     n1, n2, n3, _ = PROFILES[subject]
+    context = json.loads(context_json)
     return dumps({'schema_version': 1, 'exam': exam, 'subject': subject, 'code': code,
                   'track': track if subject == 'Tin học' else '', 'tf_questions': list(range(1, n2 + 1)),
                   'phan_1': {str(q): '' for q in range(1, n1 + 1)},
                   'phan_2': {str(q): dict.fromkeys('abcd', '') for q in range(1, n2 + 1)},
-                  'phan_3': {str(q): '' for q in range(1, n3 + 1)}})
+                  'phan_3': {str(q): '' for q in range(1, n3 + 1)}, **context})
 
 def save_key(directory, text, revision):
     key = json.loads(text)
     return dumps(AnswerKeyStore(Path(directory) / 'answer_keys').save(key, None if revision < 0 else revision))
 
+def cache_key(directory, text):
+    key = json.loads(text)
+    return dumps(AnswerKeyStore(Path(directory) / 'answer_keys').cache(key))
+
 def validate_key_json(text):
     from omr.grading import validate_key
     return dumps(validate_key(json.loads(text)))
 
-def load_key(directory, exam, subject, code, track):
-    return dumps(AnswerKeyStore(Path(directory) / 'answer_keys').load(exam, subject, code, track))
+def load_key(directory, exam, subject, code, track, context_json='{}'):
+    context = json.loads(context_json)
+    return dumps(AnswerKeyStore(Path(directory) / 'answer_keys').load(
+        exam, subject, code, track, context.get('school_id', ''), context.get('academic_year_id', ''),
+        context.get('grade_id', ''), context.get('class_id', ''), context.get('exam_id', '')))
 
-def correct_result(directory, text, section, question, answers_json, exam, subject, track):
+def _review_questions(result, subject):
+    roster = result.get('grading', {}).get('answer_key', {})
+    limits = PROFILES.get(subject)
+    review = []
+    for index, section in enumerate(('phan_1', 'phan_2', 'phan_3')):
+        active = roster.get(section)
+        limit = 6 if section == 'phan_2' and subject == 'Tin học' else limits[index] if limits else None
+        for question, answer in sorted(result.get(section, {}).items(), key=lambda item: int(item[0])):
+            if active is not None and question not in active:
+                continue
+            if active is None and limit is not None and int(question) > limit:
+                continue
+            fields = answer.items() if section == 'phan_2' else [('value', answer)]
+            unclear = [field for field, decision in fields if answer_needs_review(decision)]
+            if unclear:
+                review.append({'section': section, 'question': question, 'fields': unclear})
+    return review
+
+
+def correct_result(directory, text, section, question, answers_json, exam, subject, track, context_json='{}'):
     result = json.loads(text)
     if section not in ('phan_1', 'phan_2', 'phan_3') or question not in result.get(section, {}):
         raise ValueError('Câu cần sửa không hợp lệ.')
@@ -283,31 +296,45 @@ def correct_result(directory, text, section, question, answers_json, exam, subje
         raise ValueError('Ô cần sửa không hợp lệ.')
     for item, value in answers.items():
         decision = targets[item] if section == 'phan_2' else targets
-        if decision.get('status') == 'ok' and decision.get('source') != 'manual':
-            raise ValueError('Chỉ nhập tay các câu chưa rõ hoặc đã nhập tay.')
-        if section == 'phan_1' and value not in ('A', 'B', 'C', 'D'):
-            raise ValueError('Chọn A, B, C hoặc D.')
-        if section == 'phan_2' and value not in ('Dung', 'Sai'):
-            raise ValueError('Chọn Đúng hoặc Sai.')
-        if section == 'phan_3':
-            numeric(value)
-            value = value.strip()
+        if not answer_needs_review(decision) and decision.get('source') != 'manual':
+            raise ValueError('Ô này đã được đọc rõ và không cần xác nhận.')
+        if isinstance(value, dict) and value.get('status') in ('blank', 'multiple', 'invalid'):
+            status, value = value['status'], None
+        else:
+            status = 'ok'
+            if section == 'phan_1' and value not in ('A', 'B', 'C', 'D'):
+                raise ValueError('Chọn A, B, C hoặc D.')
+            if section == 'phan_2' and value not in ('Dung', 'Sai'):
+                raise ValueError('Chọn Đúng hoặc Sai.')
+            if section == 'phan_3':
+                numeric(value)
+                value = value.strip()
         if 'original_recognition' not in decision:
             decision['original_recognition'] = json.loads(dumps(decision))
-        decision.update(status='ok', source='manual', confidence=1.0)
+        decision.update(status=status, source='manual', confidence=1.0)
         decision['value' if section == 'phan_3' else 'answer'] = value
         if section != 'phan_3':
             decision['selected'] = value
-    return grade_result(directory, dumps(result), exam, subject, track)
+        elif status in ('ok', 'blank'):
+            groups = short_answer_columns(result.get('groups', {}), question)
+            symbols = short_answer_symbols(value, groups) if value is not None else None
+            for group, symbol in zip(groups, symbols or [None]*len(groups)):
+                group['selected'] = symbol
+    return grade_result(directory, dumps(result), exam, subject, track, context_json)
 
 
-def grade_result(directory, text, exam, subject, track):
+def grade_result(directory, text, exam, subject, track, context_json='{}'):
     result = json.loads(text)
     result.pop('grading', None)
+    context = json.loads(context_json)
     try:
-        result['grading'] = grade_with_store(result, AnswerKeyStore(Path(directory) / 'answer_keys'), exam, subject, track)
+        result['grading'] = grade_with_store(
+            result, AnswerKeyStore(Path(directory) / 'answer_keys'), exam, subject, track,
+            context.get('school_id', ''), context.get('academic_year_id', ''), context.get('grade_id', ''),
+            context.get('class_id', ''), context.get('exam_id', ''))
     except ValueError as exc:
         result['grading'] = {'status': 'unavailable', 'message': str(exc)}
+    result['review_questions'] = _review_questions(result, subject)
     capture_id = result.get('capture', {}).get('id', '')
     if capture_id.isdigit():
         _save_graded_image(directory, capture_id, result)

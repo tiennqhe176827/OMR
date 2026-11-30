@@ -1,0 +1,92 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function profilePath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function belongsToSchool(schoolId) {
+      return signedIn()
+        && exists(profilePath())
+        && get(profilePath()).data.schoolId == schoolId
+        && (get(profilePath()).data.role == 'admin'
+          || (get(profilePath()).data.role == 'teacher'
+            && get(profilePath()).data.status == 'active'));
+    }
+
+    function isSchoolAdmin(schoolId) {
+      return signedIn()
+        && exists(profilePath())
+        && get(profilePath()).data.schoolId == schoolId
+        && get(profilePath()).data.role == 'admin';
+    }
+
+    function canManageAcademicData(schoolId) {
+      return belongsToSchool(schoolId)
+        && get(profilePath()).data.role == 'teacher'
+        && get(profilePath()).data.status == 'active';
+    }
+
+    match /users/{uid} {
+      allow get: if (signedIn() && request.auth.uid == uid)
+        || (resource.data.schoolId is string && isSchoolAdmin(resource.data.schoolId));
+      allow list: if resource.data.schoolId is string
+        && isSchoolAdmin(resource.data.schoolId);
+      allow create: if request.resource.data.role == 'teacher'
+        && request.resource.data.status == 'active'
+        && request.resource.data.schoolId is string
+        && isSchoolAdmin(request.resource.data.schoolId)
+        && request.resource.data.approved_by == request.auth.uid
+        && request.resource.data.keys().hasOnly([
+          'email', 'displayName', 'schoolId', 'role', 'status',
+          'requested_at', 'approved_at', 'approved_by'
+        ])
+        && exists(/databases/$(database)/documents/accessRequests/$(request.resource.data.schoolId)/requests/$(uid))
+        && get(/databases/$(database)/documents/accessRequests/$(request.resource.data.schoolId)/requests/$(uid)).data.uid == uid
+        && get(/databases/$(database)/documents/accessRequests/$(request.resource.data.schoolId)/requests/$(uid)).data.schoolId == request.resource.data.schoolId
+        && get(/databases/$(database)/documents/accessRequests/$(request.resource.data.schoolId)/requests/$(uid)).data.email == request.resource.data.email;
+      allow update: if resource.data.schoolId is string
+        && isSchoolAdmin(resource.data.schoolId)
+        && request.resource.data.schoolId == resource.data.schoolId
+        && resource.data.role in ['teacher', 'suspended']
+        && request.resource.data.role in ['teacher', 'suspended']
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'status', 'updated_at'])
+        && ((request.resource.data.role == 'teacher' && request.resource.data.status == 'active')
+          || (request.resource.data.role == 'suspended' && request.resource.data.status == 'revoked'));
+      allow delete: if false;
+    }
+
+    match /schools/{schoolId} {
+      allow read: if belongsToSchool(schoolId);
+      allow write: if canManageAcademicData(schoolId);
+
+      match /{document=**} {
+        allow read: if canManageAcademicData(schoolId);
+        allow create, update, delete: if canManageAcademicData(schoolId);
+      }
+    }
+
+    match /accessRequests/{schoolId}/requests/{uid} {
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.schoolId == schoolId
+        && request.resource.data.email is string
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.displayName is string
+        && request.resource.data.keys().hasOnly(['uid', 'schoolId', 'email', 'displayName', 'requested_at'])
+        && exists(/databases/$(database)/documents/schools/$(schoolId));
+      allow get: if (signedIn() && request.auth.uid == uid) || isSchoolAdmin(schoolId);
+      allow list, delete: if isSchoolAdmin(schoolId);
+      allow update: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

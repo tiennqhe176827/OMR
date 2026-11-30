@@ -13,13 +13,21 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
+import com.google.android.gms.tasks.Tasks
+import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.UserProfileChangeRequest
+import com.google.firebase.firestore.FirebaseFirestore
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 class ScannerViewModel(app: Application) : AndroidViewModel(app) {
     val worker = Executors.newSingleThreadExecutor()
+    private val firebaseWorker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val generation = AtomicInteger()
     private lateinit var bridge: PyObject
@@ -52,10 +60,46 @@ class ScannerViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("scan", 0)
     var sheetTemplate by mutableStateOf(prefs.getString("sheet_template", "current") ?: "current"); private set
 
+    private var firebaseRepository: FirebaseRepository? = null
+    var firebaseConfigured by mutableStateOf(false); private set
+    var firebaseUser by mutableStateOf<FirebaseUser?>(null); private set
+    var profileDisplayName by mutableStateOf(""); private set
+    var schoolId by mutableStateOf(""); private set
+    var authMessage by mutableStateOf(""); private set
+    var authBusy by mutableStateOf(false); private set
+    var yearOptions by mutableStateOf<List<RemoteOption>>(emptyList()); private set
+    var gradeOptions by mutableStateOf<List<RemoteOption>>(emptyList()); private set
+    var classOptions by mutableStateOf<List<RemoteOption>>(emptyList()); private set
+    var examOptions by mutableStateOf<List<RemoteOption>>(emptyList()); private set
+    var answerKeyOptions by mutableStateOf<List<JSONObject>>(emptyList()); private set
+    var selectedAnswerKeyId by mutableStateOf(""); private set
+    var answerKeysLoading by mutableStateOf(false); private set
+    var answerKeyListError by mutableStateOf<String?>(null); private set
+    var academicYearId by mutableStateOf(prefs.getString("year_id", "") ?: ""); private set
+    var academicYear by mutableStateOf(prefs.getString("year_name", "") ?: ""); private set
+    var gradeId by mutableStateOf(prefs.getString("grade_id", "") ?: ""); private set
+    var gradeName by mutableStateOf(prefs.getString("grade_name", "") ?: ""); private set
+    var classId by mutableStateOf(prefs.getString("class_id", "") ?: ""); private set
+    var className by mutableStateOf(prefs.getString("class_name", "") ?: ""); private set
+    var examId by mutableStateOf(prefs.getString("exam_id", "") ?: ""); private set
+    var syncMessage by mutableStateOf("")
+
     init {
         exam = prefs.getString("exam", "Bài kiểm tra 1")!!
         subject = prefs.getString("subject", "Toán")!!
         track = prefs.getString("track", "Khoa học máy tính")!!
+        try {
+            firebaseConfigured = FirebaseApp.getApps(app).isNotEmpty()
+            if (firebaseConfigured) {
+                val auth = FirebaseAuth.getInstance()
+                firebaseRepository = FirebaseRepository(auth, FirebaseFirestore.getInstance())
+                firebaseUser = auth.currentUser
+                firebaseUser?.let { restoreAccount(it) }
+            }
+        } catch (e: Exception) {
+            firebaseConfigured = false
+            authMessage = "Không khởi tạo được Firebase: ${e.message}"
+        }
         worker.execute {
             try {
                 bridge = Python.getInstance().getModule("android_bridge")
@@ -63,6 +107,354 @@ class ScannerViewModel(app: Application) : AndroidViewModel(app) {
                 scanner.callAttr("set_template", sheetTemplate)
                 main.post { ready = true; scanning = true; message = "Đưa toàn bộ phiếu vào camera." }
             } catch (e: Exception) { main.post { message = "Không khởi tạo được OMR: ${e.message}" } }
+        }
+    }
+
+    fun signIn(email: String, password: String) {
+        val auth = if (firebaseConfigured) FirebaseAuth.getInstance() else null
+        if (auth == null) { authMessage = "App chưa được cấu hình Firebase."; return }
+        if (email.isBlank() || password.isBlank()) { authMessage = "Nhập email và mật khẩu."; return }
+        authBusy = true
+        authMessage = ""
+        firebaseWorker.execute {
+            try {
+                val user = Tasks.await(auth.signInWithEmailAndPassword(email.trim(), password), 25, TimeUnit.SECONDS)
+                    .user ?: error("Không nhận được tài khoản sau khi đăng nhập.")
+                val profile = firebaseRepository?.profile(user.uid)
+                val school = profile?.get("schoolId") as? String
+                if (school.isNullOrBlank()) {
+                    main.post {
+                        firebaseUser = user
+                        schoolId = ""
+                        profileDisplayName = profile?.get("displayName") as? String ?: user.displayName ?: user.email.orEmpty()
+                        authMessage = "Tài khoản đang chờ quản trị viên gán vào trường và cấp vai trò."
+                        authBusy = false
+                    }
+                    return@execute
+                }
+                main.post {
+                    firebaseUser = user
+                    schoolId = school
+                    profileDisplayName = profile?.get("displayName") as? String ?: user.displayName ?: user.email.orEmpty()
+                    authMessage = ""
+                    authBusy = false
+                    loadYears()
+                }
+            } catch (e: Exception) {
+                auth.signOut()
+                main.post { authBusy = false; firebaseUser = null; authMessage = friendlyAuthError(e) }
+            }
+        }
+    }
+
+    fun register(displayName: String, email: String, password: String) {
+        val auth = if (firebaseConfigured) FirebaseAuth.getInstance() else null
+        if (auth == null) { authMessage = "App chưa được cấu hình Firebase."; return }
+        if (displayName.isBlank() || email.isBlank() || password.length < 6) {
+            authMessage = "Nhập họ tên, email và mật khẩu có ít nhất 6 ký tự."; return
+        }
+        authBusy = true
+        authMessage = ""
+        firebaseWorker.execute {
+            try {
+                val user = Tasks.await(auth.createUserWithEmailAndPassword(email.trim(), password), 25, TimeUnit.SECONDS)
+                    .user ?: error("Không nhận được tài khoản sau khi đăng ký.")
+                val request = UserProfileChangeRequest.Builder().setDisplayName(displayName.trim()).build()
+                Tasks.await(user.updateProfile(request), 25, TimeUnit.SECONDS)
+                main.post {
+                    firebaseUser = user
+                    schoolId = ""
+                    profileDisplayName = displayName.trim()
+                    authMessage = "Tài khoản đã tạo. Quản trị viên cần gán trường và vai trò trước khi bạn truy cập dữ liệu."
+                    authBusy = false
+                }
+            } catch (e: Exception) {
+                val createdUser = auth.currentUser
+                main.post {
+                    if (createdUser != null) {
+                        firebaseUser = createdUser
+                        schoolId = ""
+                        profileDisplayName = createdUser.displayName ?: createdUser.email.orEmpty()
+                        authMessage = "Tài khoản đã tạo và đang chờ quản trị viên cấp quyền."
+                    } else authMessage = friendlyAuthError(e)
+                    authBusy = false
+                }
+            }
+        }
+    }
+
+    fun refreshAccess() {
+        val user = firebaseUser ?: return
+        authBusy = true
+        firebaseWorker.execute {
+            try {
+                val profile = firebaseRepository?.profile(user.uid)
+                val school = profile?.get("schoolId") as? String
+                if (school.isNullOrBlank()) {
+                    main.post {
+                        authMessage = "Quyền truy cập chưa được cấp. Hãy thử lại sau khi quản trị viên hoàn tất thiết lập."
+                        authBusy = false
+                    }
+                    return@execute
+                }
+                main.post {
+                    schoolId = school
+                    profileDisplayName = profile["displayName"] as? String ?: user.displayName ?: user.email.orEmpty()
+                    authMessage = ""
+                    authBusy = false
+                    loadYears()
+                }
+            } catch (e: Exception) {
+                main.post { authMessage = friendlyAuthError(e); authBusy = false }
+            }
+        }
+    }
+
+    fun resetPassword(email: String) {
+        val auth = if (firebaseConfigured) FirebaseAuth.getInstance() else null
+        if (auth == null || email.isBlank()) { authMessage = "Nhập email để đặt lại mật khẩu."; return }
+        authBusy = true
+        firebaseWorker.execute {
+            try {
+                Tasks.await(auth.sendPasswordResetEmail(email.trim()), 25, TimeUnit.SECONDS)
+                main.post { authBusy = false; authMessage = "Đã gửi email đặt lại mật khẩu." }
+            } catch (e: Exception) { main.post { authBusy = false; authMessage = friendlyAuthError(e) } }
+        }
+    }
+
+    fun clearAuthMessage() { authMessage = "" }
+
+    fun signOut() {
+        firebaseRepository?.signOut()
+        firebaseUser = null
+        schoolId = ""
+        profileDisplayName = ""
+        yearOptions = emptyList(); gradeOptions = emptyList(); classOptions = emptyList(); examOptions = emptyList()
+        authMessage = ""
+        reset()
+    }
+
+    private fun restoreAccount(user: FirebaseUser) {
+        authBusy = true
+        firebaseWorker.execute {
+            try {
+                val profile = firebaseRepository?.profile(user.uid)
+                val school = profile?.get("schoolId") as? String
+                if (school.isNullOrBlank()) {
+                    main.post {
+                        schoolId = ""
+                        profileDisplayName = profile?.get("displayName") as? String ?: user.displayName ?: user.email.orEmpty()
+                        authMessage = "Tài khoản đang chờ quản trị viên gán vào trường và cấp vai trò."
+                        authBusy = false
+                    }
+                    return@execute
+                }
+                main.post {
+                    schoolId = school
+                    profileDisplayName = profile?.get("displayName") as? String ?: user.displayName ?: user.email.orEmpty()
+                    authBusy = false
+                    loadYears()
+                }
+            } catch (e: Exception) {
+                main.post { schoolId = ""; authBusy = false; authMessage = friendlyAuthError(e) }
+            }
+        }
+    }
+
+    private fun friendlyAuthError(error: Exception): String {
+        val text = error.cause?.message ?: error.message.orEmpty()
+        return when {
+            "email_already_in_use" in text.lowercase() -> "Email này đã có tài khoản. Hãy đăng nhập hoặc đặt lại mật khẩu."
+            "weak_password" in text.lowercase() -> "Mật khẩu cần có ít nhất 6 ký tự."
+            "invalid_email" in text.lowercase() -> "Email chưa đúng định dạng."
+            "network" in text.lowercase() || "unavailable" in text.lowercase() -> "Không kết nối được Firebase. Kiểm tra mạng rồi thử lại."
+            "credential" in text.lowercase() || "password" in text.lowercase() || "user" in text.lowercase() -> "Email hoặc mật khẩu chưa chính xác."
+            else -> text.ifBlank { "Không xử lý được yêu cầu đăng nhập." }
+        }
+    }
+
+    private fun loadYears() {
+        val school = schoolId
+        if (school.isBlank()) return
+        firebaseWorker.execute {
+            try {
+                val options = firebaseRepository?.years(school).orEmpty()
+                main.post {
+                    yearOptions = options
+                    val preferred = options.find { it.id == academicYearId } ?: options.firstOrNull()
+                    if (preferred == null) {
+                        academicYearId = ""; academicYear = ""
+                        gradeOptions = emptyList(); classOptions = emptyList(); examOptions = emptyList()
+                        syncMessage = "Chưa có năm học. Hãy tạo dữ liệu lớp học trên web trước."
+                    } else selectYear(preferred.id)
+                }
+            } catch (e: Exception) { main.post { syncMessage = friendlyAuthError(e) } }
+        }
+    }
+
+    fun selectYear(id: String) {
+        val selected = yearOptions.find { it.id == id } ?: return
+        academicYearId = selected.id; academicYear = selected.name
+        gradeId = ""; gradeName = ""; classId = ""; className = ""; examId = ""; exam = ""
+        gradeOptions = emptyList(); classOptions = emptyList(); examOptions = emptyList()
+        saveContextPreferences()
+        val school = schoolId
+        firebaseWorker.execute {
+            try {
+                val options = firebaseRepository?.grades(school, selected.id).orEmpty()
+                main.post {
+                    if (academicYearId != selected.id) return@post
+                    gradeOptions = options
+                    val preferred = options.find { it.id == prefs.getString("grade_id", "") } ?: options.firstOrNull()
+                    if (preferred != null) selectGrade(preferred.id)
+                    else syncMessage = "Chưa có khối trong năm học này."
+                }
+            } catch (e: Exception) { main.post { syncMessage = friendlyAuthError(e) } }
+        }
+    }
+
+    fun selectGrade(id: String) {
+        val selected = gradeOptions.find { it.id == id } ?: return
+        gradeId = selected.id; gradeName = selected.name
+        classId = ""; className = ""; examId = ""; exam = ""
+        classOptions = emptyList(); examOptions = emptyList()
+        saveContextPreferences()
+        val school = schoolId; val year = academicYearId
+        firebaseWorker.execute {
+            try {
+                val options = firebaseRepository?.classes(school, year, selected.id).orEmpty()
+                main.post {
+                    if (gradeId != selected.id || academicYearId != year) return@post
+                    classOptions = options
+                    val preferred = options.find { it.id == prefs.getString("class_id", "") } ?: options.firstOrNull()
+                    if (preferred != null) selectClass(preferred.id)
+                    else syncMessage = "Chưa có lớp trong khối này."
+                }
+            } catch (e: Exception) { main.post { syncMessage = friendlyAuthError(e) } }
+        }
+    }
+
+    fun selectClass(id: String) {
+        val selected = classOptions.find { it.id == id } ?: return
+        classId = selected.id; className = selected.name
+        examId = ""; exam = ""; examOptions = emptyList()
+        saveContextPreferences()
+        loadExams()
+    }
+
+    fun selectSubject(value: String) {
+        if (subject == value) return
+        subject = value
+        examId = ""; exam = ""; examOptions = emptyList()
+        prefs.edit().putString("subject", subject).apply()
+        loadExams()
+    }
+
+    private fun loadExams() {
+        if (schoolId.isBlank() || academicYearId.isBlank() || gradeId.isBlank() || classId.isBlank()) return
+        val context = AnswerContext(schoolId, academicYearId, academicYear, gradeId, gradeName,
+            classId, className, subject, "", "")
+        firebaseWorker.execute {
+            try {
+                val options = firebaseRepository?.exams(context).orEmpty()
+                main.post {
+                    if (classId != context.classId || subject != context.subject) return@post
+                    examOptions = options
+                    val preferred = options.find { it.id == prefs.getString("exam_id", "") } ?: options.firstOrNull()
+                    if (preferred != null) selectExam(preferred.id)
+                    else syncMessage = "Chưa có bài kiểm tra môn $subject trong lớp $className."
+                }
+            } catch (e: Exception) { main.post { syncMessage = friendlyAuthError(e) } }
+        }
+    }
+
+    fun selectExam(id: String) {
+        val selected = examOptions.find { it.id == id } ?: return
+        examId = selected.id; exam = selected.name
+        saveContextPreferences()
+    }
+
+    private fun saveContextPreferences() {
+        prefs.edit().putString("year_id", academicYearId).putString("year_name", academicYear)
+            .putString("grade_id", gradeId).putString("grade_name", gradeName)
+            .putString("class_id", classId).putString("class_name", className)
+            .putString("exam_id", examId).putString("exam", exam)
+            .putString("subject", subject).putString("track", track).apply()
+    }
+
+    fun answerContextOrNull(): AnswerContext? {
+        if (schoolId.isBlank() || academicYearId.isBlank() || gradeId.isBlank() || classId.isBlank() || examId.isBlank()) return null
+        return AnswerContext(schoolId, academicYearId, academicYear, gradeId, gradeName, classId, className, subject, examId, exam)
+    }
+
+    fun loadAnswerKeys() {
+        answerKeyListError = null
+        val context = answerContextOrNull() ?: run {
+            answerKeyOptions = emptyList()
+            selectedAnswerKeyId = ""
+            answerKeysLoading = false
+            return
+        }
+        answerKeyOptions = emptyList()
+        selectedAnswerKeyId = ""
+        answerKeysLoading = true
+        firebaseWorker.execute {
+            try {
+                val remote = firebaseRepository?.answerKeys(context).orEmpty()
+                    .sortedWith(compareBy<JSONObject>({ it.optString("code") }, { it.optString("track") }))
+                main.post {
+                    if (answerContextOrNull() != context) return@post
+                    answerKeyOptions = remote
+                    answerKeysLoading = false
+                    syncMessage = if (remote.isEmpty()) "Chưa có mã đề cho ngữ cảnh đang chọn."
+                    else "Đã tải ${remote.size} mã đề đã tạo."
+                }
+            } catch (e: Exception) {
+                main.post {
+                    if (answerContextOrNull() != context) return@post
+                    answerKeyOptions = emptyList()
+                    answerKeysLoading = false
+                    val errorMessage = "Không tải được danh sách mã đề: ${friendlyAuthError(e)}"
+                    answerKeyListError = errorMessage
+                    syncMessage = errorMessage
+                }
+            }
+        }
+    }
+
+    fun selectAnswerKey(documentId: String) {
+        selectedAnswerKeyId = documentId
+        val selected = answerKeyOptions.firstOrNull { it.optString("_document_id") == documentId }
+        if (subject == "Tin học" && selected?.optString("track").orEmpty().isNotBlank()) {
+            track = selected!!.optString("track")
+        }
+    }
+
+    fun loadSelectedAnswerKey() {
+        val context = answerContextOrNull() ?: run { message = "Chọn năm học, khối, lớp và bài kiểm tra trước."; return }
+        val selected = answerKeyOptions.firstOrNull { it.optString("_document_id") == selectedAnswerKeyId }
+            ?: run { message = "Chọn một mã đề đã tạo trước khi tải."; return }
+        val selectedCode = selected.optString("code")
+        val selectedTrack = selected.optString("track", track)
+        busy = true
+        firebaseWorker.execute {
+            try {
+                val raw = firebaseRepository?.fetchAnswerKey(context, selectedCode, selectedTrack)
+                    ?: error("Không tìm thấy đáp án mã $selectedCode trong bài kiểm tra đang chọn.")
+                val validated = bridge.callAttr("validate_key_json", raw.toString()).toString()
+                val key = JSONObject(validated)
+                if (key.has("revision")) bridge.callAttr("cache_key", directory.absolutePath, validated)
+                main.post {
+                    busy = false
+                    code = key.getString("code")
+                    if (subject == "Tin học") track = key.optString("track", selectedTrack)
+                    keyRevision = key.optInt("revision", -1)
+                    keyText = validated
+                    message = "Đã tải đáp án mã $selectedCode. Kiểm tra rồi lưu nếu cần thay đổi."
+                }
+            } catch (e: Exception) {
+                main.post { busy = false; message = e.cause?.message ?: e.message ?: "Không tải được đáp án đã chọn." }
+            }
         }
     }
 
@@ -269,16 +661,66 @@ class ScannerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun grade() {
         val snapshot = result ?: return
-        prefs.edit().putString("exam", exam).putString("subject", subject).putString("track", track).apply()
+        saveContextPreferences()
         val text = JSONObject(snapshot.toString()).apply { remove("grading") }.toString()
+        val context = answerContextOrNull()
+        val contextJson = context?.fields()?.toString() ?: "{}"
+        val decision = snapshot.optJSONObject("student")?.optJSONObject("ma_de")
+        val answerCode = decision?.takeIf { it.optString("status") == "ok" }?.optString("value").orEmpty()
+        val selectedKey = answerKeyOptions.firstOrNull { it.optString("_document_id") == selectedAnswerKeyId }
+        val selectedCode = selectedKey?.optString("code").orEmpty()
+        if (selectedKey != null && answerCode != selectedCode) {
+            val reason = if (answerCode.isBlank()) {
+                "Không đọc rõ mã đề trên phiếu. Mã đã chọn là $selectedCode; hãy kiểm tra phiếu rồi quét lại."
+            } else {
+                "Phiếu có mã $answerCode nhưng phiên chấm đang chọn mã $selectedCode. Hãy đổi mã đề hoặc quét lại đúng phiếu."
+            }
+            result = JSONObject(text).put("grading", JSONObject()
+                .put("status", "unavailable")
+                .put("message", reason))
+            syncMessage = reason
+            return
+        }
+        val gradingTrack = selectedKey?.optString("track")?.takeIf { it.isNotBlank() } ?: track
         result = JSONObject(text)
-        call("grade_result", directory.absolutePath, text, exam, subject, track) { result = JSONObject(it) }
+        busy = true
+        syncMessage = if (context == null) "Chọn lớp và bài kiểm tra để tải đáp án." else "Đang đồng bộ đáp án…"
+        firebaseWorker.execute {
+            try {
+                if (context != null && answerCode.isNotBlank()) {
+                    try {
+                        val remote = firebaseRepository?.fetchAnswerKey(context, answerCode, gradingTrack)
+                        if (remote != null) {
+                            val validated = bridge.callAttr("validate_key_json", remote.toString()).toString()
+                            bridge.callAttr("cache_key", directory.absolutePath, validated)
+                            syncMessage = "Đã tải đáp án mã $answerCode từ Firebase."
+                        } else {
+                            syncMessage = "Chưa có đáp án mã $answerCode cho lớp và bài kiểm tra này."
+                        }
+                    } catch (networkError: Exception) {
+                        syncMessage = "Đang dùng đáp án đã lưu trên thiết bị."
+                    }
+                }
+                val graded = bridge.callAttr("grade_result", directory.absolutePath, text, exam, subject, gradingTrack, contextJson).toString()
+                main.post {
+                    busy = false
+                    result = JSONObject(graded)
+                    if (result?.optJSONObject("grading")?.optString("status") == "unavailable" && context == null) {
+                        syncMessage = "Chọn năm học, khối, lớp và bài kiểm tra trước khi chấm."
+                    }
+                }
+            } catch (e: Exception) {
+                main.post { busy = false; syncMessage = "Không thể chấm bài: ${e.message}" }
+            }
+        }
     }
 
     fun correctAnswer(section: String, question: String, answers: JSONObject, onSaved: () -> Unit) {
         val snapshot = result ?: return
+        val gradingTrack = snapshot.optJSONObject("grading")?.optJSONObject("answer_key")?.optString("track")
+            ?.takeIf { it.isNotBlank() } ?: track
         call("correct_result", directory.absolutePath, snapshot.toString(), section, question,
-            answers.toString(), exam, subject, track) {
+            answers.toString(), exam, subject, gradingTrack, answerContextOrNull()?.fields()?.toString() ?: "{}") {
             result = JSONObject(it)
             message = "Đã lưu bài làm nhập tay và chấm lại."
             onSaved()
@@ -304,30 +746,91 @@ class ScannerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun editKey(load: Boolean) {
         pause()
-        if (load) call("load_key", directory.absolutePath, exam, subject, code, track) {
-            if (it == "null") message = "Chưa có đáp án cho mã này. Bấm Tạo đáp án."
-            else { keyRevision = JSONObject(it).getInt("revision"); keyText = it }
-        } else call("key_skeleton", exam, subject, code, track) { keyRevision = -1; keyText = it }
+        val context = answerContextOrNull()
+        if (context == null) { message = "Chọn năm học, khối, lớp, môn và bài kiểm tra trước."; return }
+        val contextJson = context.fields().toString()
+        if (code.isBlank()) { message = "Nhập mã đề riêng trước khi tải hoặc tạo đáp án."; return }
+        busy = true
+        firebaseWorker.execute {
+            try {
+                val raw = if (load) {
+                    firebaseRepository?.fetchAnswerKey(context, code, track)?.toString()
+                        ?: bridge.callAttr("load_key", directory.absolutePath, exam, subject, code, track, contextJson)
+                            .toString().takeIf { it != "null" }
+                } else {
+                    bridge.callAttr("key_skeleton", exam, subject, code, track, contextJson).toString()
+                }
+                if (raw == null) {
+                    main.post { busy = false; message = "Chưa có đáp án mã $code trong lớp này. Bấm Tạo đáp án." }
+                } else {
+                    val validated = bridge.callAttr("validate_key_json", raw).toString()
+                    val key = JSONObject(validated)
+                    if (load && firebaseRepository != null && key.has("revision")) {
+                        bridge.callAttr("cache_key", directory.absolutePath, validated)
+                    }
+                    main.post {
+                        busy = false
+                        keyRevision = if (key.has("revision")) key.optInt("revision", -1) else -1
+                        keyText = validated
+                        if (load) message = "Đáp án đã tải về. Kiểm tra rồi lưu nếu cần thay đổi."
+                    }
+                }
+            } catch (e: Exception) {
+                main.post { busy = false; message = e.message ?: "Không tải được đáp án." }
+            }
+        }
     }
 
     fun saveKey() {
         val text = keyText ?: return
-        call("save_key", directory.absolutePath, text, keyRevision) {
-            keyText = null
-            message = "Đã lưu đáp án mã ${JSONObject(it).getString("code")}."
-            if (result != null) grade()
+        val user = firebaseUser ?: run { message = "Đăng nhập trước khi lưu đáp án."; return }
+        busy = true
+        firebaseWorker.execute {
+            try {
+                val key = JSONObject(text)
+                val context = answerContextOrNull() ?: error("Chọn năm học, khối, lớp và bài kiểm tra trước.")
+                context.fields().keys().asSequence().forEach { field -> key.put(field, context.fields().get(field)) }
+                val validated = JSONObject(bridge.callAttr("validate_key_json", key.toString()).toString())
+                val saved = firebaseRepository?.saveAnswerKey(validated, keyRevision.takeIf { it >= 0 }, user.uid)
+                    ?: error("Firebase chưa sẵn sàng.")
+                bridge.callAttr("cache_key", directory.absolutePath, saved.toString())
+                main.post {
+                    busy = false
+                    keyRevision = saved.optInt("revision", -1)
+                    keyText = null
+                    message = "Đã lưu và đồng bộ đáp án mã ${saved.getString("code")}."
+                    loadAnswerKeys()
+                    if (result != null) grade()
+                }
+            } catch (e: Exception) {
+                main.post { busy = false; message = e.cause?.message ?: e.message ?: "Không lưu được đáp án." }
+            }
         }
     }
 
     fun importKey(text: String) {
         pause()
-        call("validate_key_json", text) {
-            val key = JSONObject(it)
-            exam = key.getString("exam"); subject = key.getString("subject")
-            code = key.getString("code")
-            if (subject == "Tin học") track = key.getString("track")
-            keyRevision = -1; keyText = it
-            message = "Kiểm tra đáp án đã nhập rồi bấm Lưu. Mã có sẵn cần được tải trước khi sửa."
+        val context = answerContextOrNull() ?: run { message = "Chọn lớp và bài kiểm tra trước khi nhập JSON."; return }
+        busy = true
+        firebaseWorker.execute {
+            try {
+                val imported = JSONObject(text)
+                if (imported.optString("subject") != subject || imported.optString("exam") != exam) {
+                    error("JSON phải khớp môn và bài kiểm tra đang chọn.")
+                }
+                context.fields().keys().asSequence().forEach { field -> imported.put(field, context.fields().get(field)) }
+                val validated = bridge.callAttr("validate_key_json", imported.toString()).toString()
+                main.post {
+                    busy = false
+                    val key = JSONObject(validated)
+                    code = key.getString("code")
+                    if (subject == "Tin học") track = key.getString("track")
+                    keyRevision = -1; keyText = validated
+                    message = "JSON hợp lệ. Kiểm tra đáp án rồi bấm Lưu để đồng bộ."
+                }
+            } catch (e: Exception) {
+                main.post { busy = false; message = e.message ?: "JSON chưa đúng định dạng." }
+            }
         }
     }
 
@@ -336,6 +839,8 @@ class ScannerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openScan(file: File) {
         pause()
+        // A history item uses the code printed on its own sheet, not the active camera session selection.
+        selectedAnswerKeyId = ""
         busy = true
         worker.execute {
             try {
@@ -357,5 +862,5 @@ class ScannerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    override fun onCleared() { pause(); worker.shutdown() }
+    override fun onCleared() { pause(); worker.shutdown(); firebaseWorker.shutdown() }
 }

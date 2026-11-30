@@ -6,6 +6,8 @@ from .roi_extraction import iter_groups, pixel_rect
 COLORS = {'marker': (0, 255, 255), 'roi': (255, 255, 0), 'blank': (255, 0, 0),
           'ok': (0, 180, 0), 'multiple': (0, 0, 255), 'ambiguous': (0, 165, 255),
           'weak': (180, 0, 180)}
+GRADE_WRONG = (0, 0, 230)
+GRADE_CORRECTION = (187, 65, 127)
 
 
 def draw_markers(image, markers, corners=None):
@@ -125,47 +127,208 @@ def draw_grid(image, template, decisions=None):
     return canvas
 
 
+def answer_needs_review(decision):
+    return decision.get('source') != 'manual' and decision.get('status', 'missing') not in ('ok', 'blank')
+
+
+def short_answer_columns(all_groups, question):
+    prefix = f'P3:Q{question}:C'
+    return [group for _, group in sorted(
+        (int(group_id[len(prefix):]), group) for group_id, group in all_groups.items()
+        if group_id.startswith(prefix) and group_id[len(prefix):].isdigit()
+    )]
+
+
+def short_answer_symbols(value, groups):
+    from .grading import numeric
+    exact = value.strip().lstrip('+').replace('.', ',')
+    number = format(numeric(value), 'f')
+    compact = (number.rstrip('0').rstrip('.') if '.' in number else number).replace('.', ',')
+    for symbols in (exact, compact):
+        for offset in range(len(groups) - len(symbols) + 1):
+            if all(symbol in group.get('bubble_scores', {})
+                   for symbol, group in zip(symbols, groups[offset:])):
+                return [None]*offset + list(symbols) + [None]*(len(groups)-offset-len(symbols))
+    return None
+
+
+def _draw_graded_entry(canvas, decision, comparison, groups, short=False):
+    review = answer_needs_review(decision) or (
+        comparison is not None and comparison.get('correct_min') != comparison.get('correct_max'))
+    correct = not review and comparison is not None and comparison['correct_min'] == 1
+    wrong = not review and comparison is not None and not correct
+    if review:
+        selected_color = COLORS['ambiguous']
+    elif comparison is None:
+        selected_color = (150, 150, 150)
+    else:
+        selected_color = COLORS['ok'] if correct else GRADE_WRONG
+    expected = comparison.get('expected') if wrong else None
+    solutions = short_answer_symbols(expected, groups) if short and expected else [expected]*len(groups)
+
+    def mark(bubbles, symbol, color, fill=False):
+        bubble = bubbles.get(symbol)
+        if not bubble or 'center_canonical' not in bubble:
+            return
+        center = tuple(round(x) for x in bubble['center_canonical'])
+        radius = bubble['radius_px']
+        cv2.circle(canvas, center, max(3, round(radius*(.66 if fill else 1.14))), color,
+                   -1 if fill else max(3, round(radius*.35)))
+
+    for index, group in enumerate(groups):
+        bubbles = group.get('bubble_scores', {})
+        selected = group.get('selected') if short else decision.get('answer')
+        if selected is None and not short:
+            selected = decision.get('selected', decision.get('original_recognition', {}).get('selected'))
+        if selected is None and review:
+            selected = [symbol for symbol, state in group.get('bubble_states', {}).items() if state != 'blank']
+        solution = solutions[index] if solutions is not None else None
+        if not isinstance(selected, list):
+            selected = [selected]
+        for symbol in selected:
+            if symbol is not None and symbol != solution:
+                mark(bubbles, symbol, selected_color)
+        if solution is not None:
+            mark(bubbles, solution, GRADE_CORRECTION, fill=True)
+
+    if short and expected and solutions is None:
+        bubbles = [bubble for group in groups for bubble in group.get('bubble_scores', {}).values()
+                   if 'center_canonical' in bubble]
+        if bubbles:
+            left = min(b['center_canonical'][0] for b in bubbles)
+            bottom = max(b['center_canonical'][1] + 2*b['radius_px'] for b in bubbles)
+            cv2.putText(canvas, expected.replace('.', ','), (round(left), min(canvas.shape[0]-4, round(bottom))),
+                        cv2.FONT_HERSHEY_SIMPLEX, .65, GRADE_CORRECTION, 2, cv2.LINE_AA)
+
+
+def _correct_counts(details):
+    sections, true_false = {}, []
+    for detail in details:
+        section = detail['section']
+        comparisons = detail['statements'].values() if section == 'phan_2' else (detail,)
+        low = sum(item['correct_min'] for item in comparisons)
+        high = sum(item['correct_max'] for item in comparisons)
+        size = len(comparisons)
+        prior_low, prior_high, prior_size = sections.get(section, (0, 0, 0))
+        sections[section] = (prior_low+low, prior_high+high, prior_size+size)
+        if section == 'phan_2':
+            true_false.append((detail['question'], (low, high, size)))
+    return sections, true_false
+
+
+def _add_score_header(canvas, result):
+    width = canvas.shape[1]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    background, text, accent = (250, 251, 252), (38, 43, 53), (120, 47, 89)
+    grading = result.get('grading', {})
+    counts, true_false = _correct_counts(grading.get('details', []))
+    header_height = .204 if true_false else .168
+    header = np.full((max(1, round(width*header_height)), width, 3), background, dtype=canvas.dtype)
+
+    def put(label, x, y, scale, limit, color=text, center=False):
+        scale *= width/1600
+        thickness = max(1, round(3*scale))
+        text_width = cv2.getTextSize(label, font, scale, thickness)[0][0]
+        if text_width > limit:
+            scale *= limit/text_width
+            thickness = max(1, round(3*scale))
+            text_width = cv2.getTextSize(label, font, scale, thickness)[0][0]
+        if center:
+            x -= text_width/2
+        cv2.putText(header, label, (round(x), round(width*y)), font, scale, color, thickness, cv2.LINE_AA)
+
+    def format_number(value):
+        return f'{value:.2f}'.rstrip('0').rstrip('.').replace('.', ',')
+
+    def score_text(score):
+        if 'score_min' not in score:
+            return '--'
+        low, high = format_number(score['score_min']), format_number(score['score_max'])
+        earned = low if low == high else f'{low}-{high}'
+        return f'{earned} / {format_number(score["maximum"])}'
+
+    def count_text(count):
+        low, high, total = count
+        correct = str(low) if low == high else f'{low}-{high}'
+        return f'{correct}/{total}'
+
+    student = result.get('student', {})
+    identity = '   '.join(
+        f'{label}: {student.get(field, {}).get("value") or "--"}'
+        for label, field in (('SBD', 'so_bao_danh'), ('MA DE', 'ma_de'))
+    )
+    put(identity, .023*width, .032, 1.4, .39*width)
+    legend_x = .45*width
+    for label, color, span in (
+        ('Dung', COLORS['ok'], .11), ('Sai', GRADE_WRONG, .09),
+        ('Dap an dung', GRADE_CORRECTION, .176), ('Chua ro', COLORS['ambiguous'], .15),
+    ):
+        cv2.circle(header, (round(legend_x), round(width*.025)), max(1, round(width*.0048)),
+                   color, -1, cv2.LINE_AA)
+        put(label, legend_x + .012*width, .032, 1.18, (span-.022)*width)
+        legend_x += span*width
+
+    left, right = round(.018*width), round(.982*width)
+    top, bottom = round(.046*width), round(.158*width)
+    cell_width = (right-left)/4
+    border = (221, 216, 222)
+    stroke = max(1, round(width*.0018))
+    cv2.rectangle(header, (left, top), (right, bottom), (247, 244, 243), -1)
+    cv2.rectangle(header, (round(left+3*cell_width), top), (right, bottom), (248, 233, 243), -1)
+    cv2.rectangle(header, (left, top), (right, bottom), border, stroke)
+    for index in range(1, 4):
+        boundary = round(left + index*cell_width)
+        cv2.line(header, (boundary, top), (boundary, bottom), border, stroke)
+
+    total = 'TONG TAM' if grading.get('status') == 'review_required' else 'TONG DIEM'
+    sections = grading.get('sections', {})
+    columns = (('PHAN I', 'phan_1'), ('PHAN II', 'phan_2'), ('PHAN III', 'phan_3'), (total, None))
+    for index, (label, section) in enumerate(columns):
+        x = left + (index+.5)*cell_width
+        score = grading if section is None else sections.get(section, {})
+        color = accent if section is None else text
+        put(label, x, .077, 1.6, .86*cell_width, color, center=True)
+        count = counts.get(section)
+        score_baseline, score_scale = (.116, 1.96) if count else (.128, 2.22)
+        put(score_text(score), x, score_baseline, score_scale, .86*cell_width, color, center=True)
+        if count:
+            unit = 'Y' if section == 'phan_2' else 'CAU'
+            put(f'DUNG {count_text(count)} {unit}', x, .144, 1.31, .86*cell_width, text, center=True)
+
+    if true_false:
+        row_top, row_bottom = round(.165*width), round(.195*width)
+        cv2.rectangle(header, (left, row_top), (right, row_bottom), (247, 244, 243), -1)
+        cv2.rectangle(header, (left, row_top), (right, row_bottom), border, stroke)
+        put('PHAN II', left+.062*width, .186, 1.28, .102*width, text, center=True)
+        start = left+.125*width
+        question_width = (right-start)/len(true_false)
+        for index, (question, count) in enumerate(true_false):
+            boundary = start + index*question_width
+            cv2.line(header, (round(boundary), row_top), (round(boundary), row_bottom), border, stroke)
+            put(f'CAU {question}  {count_text(count)}', boundary+question_width/2, .186, 1.34,
+                .9*question_width, text, center=True)
+    return cv2.vconcat([header, canvas])
+
+
 def draw_graded_answers(image, result):
-    """Color answers by key comparison; unknown/ungraded answers stay distinct."""
-    canvas = image.copy()
+    """Show the score and distinguish verified errors from undecided answers."""
+    canvas = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
     details = {(d['section'], str(d['question'])): d
                for d in result.get('grading', {}).get('details', [])}
-    def color_for(comparison):
-        if comparison is None:
-            return (150, 150, 150)
-        if comparison.get('correct_min') == comparison.get('correct_max'):
-            return (0, 180, 0) if comparison['correct_min'] == 1 else (0, 0, 230)
-        return (0, 165, 255)
-    for section, prefix in [('phan_1', 'P1'), ('phan_2', 'P2'), ('phan_3', 'P3')]:
-        for q, answer in result.get(section, {}).items():
-            entries = answer.items() if section == 'phan_2' else [(None, answer)]
-            detail = details.get((section, q))
-            for item, decision in entries:
-                group_id = f'{prefix}:Q{q}' + (f':{item}' if item else '')
-                groups = [v for k, v in result.get('groups', {}).items()
-                          if k == group_id or (section == 'phan_3' and k.startswith(group_id+':'))]
-                measurements = [b for g in groups for b in g.get('bubble_scores', {}).values()
-                                if 'center_canonical' in b]
-                if not measurements:
-                    continue
-                comparison = detail.get('statements', {}).get(item) if detail and item else detail
-                color = color_for(comparison)
-                low = np.min([np.array(b['center_canonical'])-b['radius_px']*1.4 for b in measurements], axis=0)
-                high = np.max([np.array(b['center_canonical'])+b['radius_px']*1.4 for b in measurements], axis=0)
-                cv2.rectangle(canvas, tuple(np.round(low).astype(int)), tuple(np.round(high).astype(int)), color, 3)
-                manual = decision.get('source') == 'manual'
-                if manual:
-                    value = decision.get('value' if section == 'phan_3' else 'answer', '')
-                    cv2.putText(canvas, f'MANUAL: {value}', (round(low[0]), round(low[1])-5),
-                                cv2.FONT_HERSHEY_SIMPLEX, .45, color, 1)
-                if section == 'phan_3' and manual:
-                    continue
-                for group in groups:
-                    selected = decision.get('answer') if section != 'phan_3' else group.get('selected')
-                    selected = selected if isinstance(selected, list) else [selected]
-                    for symbol in selected:
-                        bubble = group.get('bubble_scores', {}).get(symbol)
-                        if bubble:
-                            center = tuple(round(x) for x in bubble['center_canonical'])
-                            cv2.circle(canvas, center, max(3, round(bubble['radius_px'])), color, 3)
-    return canvas
+    groups = result.get('groups', {})
+    for section, prefix in (('phan_1', 'P1'), ('phan_2', 'P2'), ('phan_3', 'P3')):
+        for question, answer in result.get(section, {}).items():
+            detail = details.get((section, question))
+            if details and detail is None:
+                continue
+            if section == 'phan_3':
+                _draw_graded_entry(canvas, answer, detail, short_answer_columns(groups, question), short=True)
+            elif section == 'phan_2':
+                for item, decision in answer.items():
+                    group = groups.get(f'{prefix}:Q{question}:{item}', {})
+                    comparison = detail.get('statements', {}).get(item) if detail else None
+                    _draw_graded_entry(canvas, decision, comparison, [group])
+            else:
+                group = groups.get(f'{prefix}:Q{question}', {})
+                _draw_graded_entry(canvas, answer, detail, [group])
+    return _add_score_header(canvas, result)
