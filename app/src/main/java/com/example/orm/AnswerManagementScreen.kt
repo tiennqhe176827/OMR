@@ -1,16 +1,20 @@
 package com.example.orm
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -23,19 +27,37 @@ import org.json.JSONObject
 @Composable
 fun AnswerManagementScreen(vm: ScannerViewModel, onImport: () -> Unit) {
     val context = vm.answerContextOrNull()
-    var expandedOverride by rememberSaveable { mutableStateOf<Boolean?>(null) }
-    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var level by rememberSaveable { mutableIntStateOf(0) }
     var newCode by rememberSaveable { mutableStateOf("") }
+    var showNewKeyForm by rememberSaveable { mutableStateOf(false) }
     var showFeedback by rememberSaveable { mutableStateOf(false) }
-    var keyToDelete by remember(context) { mutableStateOf<JSONObject?>(null) }
-    val contextExpanded = expandedOverride ?: (context == null)
-    val canEdit = vm.ready && !vm.busy && context != null
-    val keys = vm.answerKeyOptions
+    var folderDialogKind by remember { mutableStateOf<FolderKind?>(null) }
+    var folderEditing by remember { mutableStateOf<RemoteOption?>(null) }
+    var folderDraft by rememberSaveable { mutableStateOf("") }
+    var folderToDelete by remember { mutableStateOf<Pair<FolderKind, RemoteOption>?>(null) }
+    var showExamDialog by rememberSaveable { mutableStateOf(false) }
+    var examDraft by rememberSaveable { mutableStateOf("") }
+    var keyToDelete by remember { mutableStateOf<JSONObject?>(null) }
     val colors = MaterialTheme.colorScheme
-
-    LaunchedEffect(context) {
-        showFeedback = false
-        vm.loadAnswerKeys()
+    val keys = vm.answerKeyOptions
+    val subjects = vm.allowedSubjects.mapNotNull { name ->
+        teachingSubjectIds[name]?.let { RemoteOption(it, name) }
+    }
+    val folders = when (level) {
+        0 -> vm.yearOptions
+        1 -> vm.gradeOptions
+        2 -> vm.classOptions
+        3 -> subjects
+        4 -> vm.examOptions
+        else -> emptyList()
+    }
+    val titles = listOf("Năm học", "Khối", "Lớp", "Môn học", "Bài kiểm tra", "Mã đề")
+    val breadcrumb = buildList {
+        if (level >= 1) add(vm.academicYear.ifBlank { "Năm học" })
+        if (level >= 2) add(vm.gradeName.ifBlank { "Khối" })
+        if (level >= 3) add(vm.className.ifBlank { "Lớp" })
+        if (level >= 4) add(vm.subject.ifBlank { "Môn học" })
+        if (level >= 5) add(vm.exam.ifBlank { "Bài kiểm tra" })
     }
 
     fun runAnswerAction(action: () -> Unit) {
@@ -44,85 +66,107 @@ fun AnswerManagementScreen(vm: ScannerViewModel, onImport: () -> Unit) {
         action()
     }
 
+    LaunchedEffect(level, context) {
+        showFeedback = false
+        if (level == 5) vm.loadAnswerKeys()
+    }
+
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         BoxWithConstraints(Modifier.widthIn(max = 720.dp).fillMaxSize()) {
-            val fontScale = LocalDensity.current.fontScale
-            val columns = when {
-                maxWidth >= 600.dp && fontScale < 1.3f -> 3
-                maxWidth >= 320.dp && fontScale < 1.45f -> 2
-                else -> 1
-            }
-            val groupClassWithYear = maxWidth >= 352.dp && fontScale <= 1.15f
-            val rows = remember(keys, columns) { keys.chunked(columns) }
-
+            val columns = if (maxWidth >= 600.dp) 2 else 1
+            val keyRows = remember(keys, columns) { keys.chunked(columns) }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 24.dp),
+                contentPadding = PaddingValues(start = 16.dp, top = 10.dp, end = 16.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                item("exam") {
-                    AnswerExamSelector(vm, context, contextExpanded, groupClassWithYear) {
-                        expandedOverride = !contextExpanded
+                item("breadcrumbs") {
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(
+                            onClick = { level = 0; showNewKeyForm = false },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) { Text("Thư mục") }
+                        breadcrumb.forEachIndexed { index, name ->
+                            Text("›", color = colors.onSurfaceVariant)
+                            TextButton(
+                                onClick = { level = index + 1; showNewKeyForm = false },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            ) { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        }
                     }
                 }
-                item("tabs") {
-                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                        SegmentedButton(
-                            selected = tab == 0,
-                            onClick = { tab = 0 },
-                            shape = SegmentedButtonDefaults.itemShape(0, 3),
-                        ) { Text("Mã đề") }
-                        SegmentedButton(
-                            selected = tab == 1,
-                            onClick = { tab = 1 },
-                            shape = SegmentedButtonDefaults.itemShape(1, 3),
-                        ) { Text("Tạo / Nhập") }
-                        SegmentedButton(
-                            selected = tab == 2,
-                            onClick = { tab = 2 },
-                            shape = SegmentedButtonDefaults.itemShape(2, 3),
-                        ) { Text("Khối / Lớp") }
+                item("heading") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(titles[level], style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    if (level == 5) {
+                                        if (vm.answerKeysLoading) "Đang tải mã đề…" else keys.size.toString() + " mã đề"
+                                    } else folders.size.toString() + " thư mục",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                            if (level == 5 && context != null) {
+                                TextButton(
+                                    onClick = { showFeedback = false; vm.loadAnswerKeys() },
+                                    enabled = !vm.busy && !vm.answerKeysLoading,
+                                ) { Text("Làm mới") }
+                            }
+                        }
+                        when (level) {
+                            1 -> if (!vm.busy && vm.canManageFolder(FolderKind.GRADE)) {
+                                FilledTonalButton(onClick = {
+                                    folderEditing = null
+                                    folderDraft = ""
+                                    folderDialogKind = FolderKind.GRADE
+                                }) { Text("+  Thêm khối") }
+                            }
+                            2 -> if (!vm.busy && vm.canManageFolder(FolderKind.CLASS)) {
+                                FilledTonalButton(onClick = {
+                                    folderEditing = null
+                                    folderDraft = ""
+                                    folderDialogKind = FolderKind.CLASS
+                                }) { Text("+  Thêm lớp") }
+                            }
+                            4 -> FilledTonalButton(
+                                onClick = { examDraft = ""; showExamDialog = true },
+                                enabled = !vm.busy && vm.classId.isNotBlank() && vm.subject in vm.allowedSubjects,
+                            ) { Text("+  Thêm bài kiểm tra") }
+                            5 -> Button(
+                                onClick = { showNewKeyForm = !showNewKeyForm },
+                                enabled = context != null && vm.ready && !vm.busy,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text(if (showNewKeyForm) "Đóng tạo mã đề" else "+  Tạo mã đề / nhập JSON") }
+                        }
                     }
                 }
                 if (showFeedback && vm.message.isNotBlank()) {
                     item("feedback") {
                         Surface(color = colors.secondaryContainer, shape = MaterialTheme.shapes.medium) {
-                            Text(vm.message, modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                style = MaterialTheme.typography.bodySmall)
+                            Text(vm.message, modifier = Modifier.fillMaxWidth().padding(12.dp), style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
-                if (tab == 2) {
-                    item("academic-folders") { AcademicFoldersPanel(vm) { runAnswerAction(it) } }
-                } else if (tab == 1) {
-                    item("new-key") {
+                if (level == 5 && showNewKeyForm) {
+                    item("new-key-form") {
                         NewAnswerKeyForm(
                             code = newCode,
                             onCodeChange = { newCode = it.filter(Char::isDigit).take(16) },
-                            enabled = canEdit,
+                            enabled = vm.ready && !vm.busy && context != null,
                             onCreate = { runAnswerAction { vm.code = newCode; vm.editKey(false) } },
                             onImport = { runAnswerAction(onImport) },
                         )
                     }
-                } else {
-                    item("key-list-header") {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                if (context == null || vm.answerKeysLoading || vm.answerKeyListError != null) "Mã đề"
-                                else "${keys.size} mã đề",
-                                modifier = Modifier.weight(1f),
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            TextButton(
-                                onClick = { showFeedback = false; vm.loadAnswerKeys() },
-                                enabled = context != null && !vm.busy && !vm.answerKeysLoading,
-                            ) { Text("Làm mới") }
-                        }
-                    }
+                }
+                if (level == 5) {
                     when {
                         context == null -> item("missing-context") {
-                            AnswerListNotice("Chọn lớp, môn và bài kiểm tra để xem mã đề.")
+                            AnswerListNotice("Hãy đi lần lượt qua năm học, khối, lớp, môn và bài kiểm tra.")
                         }
                         vm.answerKeysLoading -> item("loading") {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -133,25 +177,26 @@ fun AnswerManagementScreen(vm: ScannerViewModel, onImport: () -> Unit) {
                         vm.answerKeyListError != null -> item("load-error") {
                             AnswerListNotice(vm.answerKeyListError.orEmpty())
                         }
-                        keys.isEmpty() -> item("empty") {
-                            AnswerListNotice("Bài thi này chưa có mã đề.") {
-                                TextButton(onClick = { tab = 1 }) { Text("Tạo mã đề") }
-                            }
+                        keys.isEmpty() -> item("empty-keys") {
+                            AnswerListNotice("Chưa có mã đề. Dùng nút phía trên để tạo mã đề hoặc nhập JSON.")
                         }
-                        else -> items(rows, key = { it.first().optString("_document_id") }) { row ->
+                        else -> items(keyRows, key = { row -> row.first().optString("_document_id") }) { row ->
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 row.forEach { key ->
                                     val documentId = key.optString("_document_id")
                                     Column(Modifier.weight(1f)) {
-                                        AnswerKeyTile(key, documentId == vm.selectedAnswerKeyId, canEdit, Modifier.fillMaxWidth()) {
+                                        AnswerKeyTile(key, documentId == vm.selectedAnswerKeyId, !vm.busy, Modifier.fillMaxWidth()) {
                                             runAnswerAction {
                                                 vm.selectAnswerKey(documentId)
                                                 vm.loadSelectedAnswerKey()
                                             }
                                         }
-                                        TextButton(onClick = { keyToDelete = key }, enabled = canEdit,
-                                            modifier = Modifier.align(Alignment.End)) {
-                                            Text("Xóa", color = if (canEdit) colors.error else colors.onSurfaceVariant)
+                                        TextButton(
+                                            onClick = { keyToDelete = key },
+                                            enabled = !vm.busy,
+                                            modifier = Modifier.align(Alignment.End),
+                                        ) {
+                                            Text("Xóa", color = if (!vm.busy) colors.error else colors.onSurfaceVariant)
                                         }
                                     }
                                 }
@@ -159,110 +204,260 @@ fun AnswerManagementScreen(vm: ScannerViewModel, onImport: () -> Unit) {
                             }
                         }
                     }
-                }
-            }
-        }
-    }
-    keyToDelete?.let { item ->
-        val code = item.optString("code")
-        AlertDialog(onDismissRequest = { keyToDelete = null }, title = { Text("Xóa mã đề $code?") },
-            text = { Text("Đáp án này sẽ bị xóa khỏi bài kiểm tra.") },
-            confirmButton = { TextButton(onClick = {
-                keyToDelete = null
-                runAnswerAction { vm.deleteAnswerKey(item) }
-            }) { Text("Xóa", color = colors.error) } },
-            dismissButton = { TextButton(onClick = { keyToDelete = null }) { Text("Hủy") } })
-    }
-}
-
-@Composable
-private fun AcademicFoldersPanel(vm: ScannerViewModel, onAction: (() -> Unit) -> Unit) {
-    var kind by remember { mutableStateOf(FolderKind.GRADE) }
-    var editing by remember { mutableStateOf<RemoteOption?>(null) }
-    var name by remember { mutableStateOf<String?>(null) }
-    var deleting by remember { mutableStateOf<RemoteOption?>(null) }
-    val options = if (kind == FolderKind.GRADE) vm.gradeOptions else vm.classOptions
-    val canManage = !vm.busy && vm.canManageFolder(kind)
-    val colors = MaterialTheme.colorScheme
-    Surface(color = colors.surface, shape = MaterialTheme.shapes.large, border = BorderStroke(1.dp, colors.outlineVariant)) {
-        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                FilterChip(selected = kind == FolderKind.GRADE, onClick = { kind = FolderKind.GRADE; name = null }, label = { Text("Khối") })
-                FilterChip(selected = kind == FolderKind.CLASS, onClick = { kind = FolderKind.CLASS; name = null }, label = { Text("Lớp") })
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { editing = null; name = "" }, enabled = canManage) { Text("Thêm ${kind.label}") }
-            }
-            val scope = if (kind == FolderKind.GRADE) vm.academicYear else vm.gradeName
-            if (scope.isNotBlank()) Text(scope, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-            if (options.isEmpty()) {
-                Text(if (vm.canManageFolder(kind)) "Chưa có ${kind.label}." else "Chọn năm học và khối ở phần Bài kiểm tra.",
-                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-            }
-            options.forEach { item ->
-                HorizontalDivider(color = colors.outlineVariant)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(item.name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                    TextButton(onClick = { editing = item; name = item.name }, enabled = canManage) { Text("Sửa") }
-                    TextButton(onClick = { deleting = item }, enabled = canManage) {
-                        Text("Xóa", color = if (canManage) colors.error else colors.onSurfaceVariant)
-                    }
-                }
-            }
-        }
-    }
-    name?.let { value ->
-        AlertDialog(onDismissRequest = { name = null }, title = { Text(if (editing == null) "Thêm ${kind.label}" else "Sửa tên ${kind.label}") },
-            text = { OutlinedTextField(value, { name = it }, label = { Text("Tên ${kind.label}") }, singleLine = true) },
-            confirmButton = { TextButton(onClick = {
-                val current = editing
-                name = null
-                onAction { vm.updateFolder(kind, current, value) }
-            }, enabled = value.isNotBlank()) { Text("Lưu") } },
-            dismissButton = { TextButton(onClick = { name = null }) { Text("Hủy") } })
-    }
-    deleting?.let { item ->
-        AlertDialog(onDismissRequest = { deleting = null }, title = { Text("Xóa ${item.name}?") },
-            text = { Text("Thư mục cùng dữ liệu bên trong sẽ được ẩn khỏi danh sách.") },
-            confirmButton = { TextButton(onClick = {
-                deleting = null
-                onAction { vm.updateFolder(kind, item, null) }
-            }) { Text("Xóa", color = colors.error) } },
-            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Hủy") } })
-    }
-}
-
-@Composable
-private fun AnswerExamSelector(vm: ScannerViewModel, context: AnswerContext?, expanded: Boolean,
-                               groupClassWithYear: Boolean, onToggle: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    Surface(color = colors.primaryContainer, shape = MaterialTheme.shapes.large) {
-        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text("Bài kiểm tra", style = MaterialTheme.typography.labelMedium, color = colors.onPrimaryContainer)
-                    Text(context?.examName?.ifBlank { null } ?: "Chưa chọn bài kiểm tra",
-                        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
-                        color = colors.onPrimaryContainer, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (context != null) {
-                        Text(listOf(context.className, context.subject, context.yearName).filter { it.isNotBlank() }.joinToString(" · "),
-                            style = MaterialTheme.typography.bodySmall, color = colors.onPrimaryContainer,
-                            maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        if (context.subject == "Tin học" && vm.track.isNotBlank()) {
-                            Text(vm.track, style = MaterialTheme.typography.bodySmall, color = colors.onPrimaryContainer,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                } else if (folders.isEmpty() && vm.folderOptionsLoading) {
+                    item("folder-loading") {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text("Đang tải thư mục " + titles[level].lowercase() + "…",
+                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         }
                     }
+                } else if (folders.isEmpty()) {
+                    item("empty-folders") {
+                        val message = when (level) {
+                            0 -> "Chưa có năm học. Hãy thêm năm học trên web để bắt đầu."
+                            1 -> "Năm học này chưa có khối. Dùng nút Thêm khối ở trên."
+                            2 -> "Khối này chưa có lớp. Dùng nút Thêm lớp ở trên."
+                            3 -> "Tài khoản chưa có môn học được cấp quyền."
+                            else -> "Chưa có bài kiểm tra. Tạo thư mục bài kiểm tra để bắt đầu thêm mã đề."
+                        }
+                        AnswerListNotice(message)
+                    }
+                } else {
+                    items(folders, key = { it.id }) { folder ->
+                        val folderKind = when (level) {
+                            1 -> FolderKind.GRADE
+                            2 -> FolderKind.CLASS
+                            else -> null
+                        }
+                        val selected = when (level) {
+                            0 -> folder.id == vm.academicYearId
+                            1 -> folder.id == vm.gradeId
+                            2 -> folder.id == vm.classId
+                            3 -> folder.name == vm.subject
+                            4 -> folder.id == vm.examId
+                            else -> false
+                        }
+                        FolderListItem(
+                            folder = folder,
+                            selected = selected,
+                            subtitle = titles[level],
+                            enabled = !vm.busy,
+                            onOpen = {
+                                vm.message = ""
+                                showFeedback = false
+                                showNewKeyForm = false
+                                when (level) {
+                                    0 -> { vm.selectYear(folder.id); level = 1 }
+                                    1 -> { vm.selectGrade(folder.id); level = 2 }
+                                    2 -> { vm.selectClass(folder.id); level = 3 }
+                                    3 -> { vm.selectSubject(folder.name); level = 4 }
+                                    4 -> { vm.selectExam(folder.id); level = 5 }
+                                }
+                            },
+                            onRename = folderKind?.let { kind -> {
+                                folderEditing = folder
+                                folderDraft = folder.name
+                                folderDialogKind = kind
+                            } },
+                            onDelete = folderKind?.let { kind -> { folderToDelete = kind to folder } },
+                        )
+                    }
                 }
-                FilledTonalButton(onClick = onToggle, enabled = !vm.busy,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)) {
-                    Text(if (expanded) "Thu gọn" else "Đổi")
-                }
-            }
-            if (expanded) {
-                HorizontalDivider(color = colors.onPrimaryContainer.copy(alpha = .16f))
-                ExamContextFields(vm, groupClassWithYear)
             }
         }
+    }
+
+    folderDialogKind?.let { kind ->
+        AlertDialog(
+            onDismissRequest = { if (!vm.busy) folderDialogKind = null },
+            title = { Text(if (folderEditing == null) "Thêm " + kind.label else "Đổi tên " + kind.label) },
+            text = {
+                OutlinedTextField(
+                    value = folderDraft,
+                    onValueChange = { folderDraft = it },
+                    label = { Text("Tên " + kind.label) },
+                    singleLine = true,
+                    enabled = !vm.busy,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val name = folderDraft
+                        val editing = folderEditing
+                        folderDialogKind = null
+                        runAnswerAction { vm.updateFolder(kind, editing, name) }
+                    },
+                    enabled = !vm.busy && folderDraft.isNotBlank(),
+                ) { Text("Lưu") }
+            },
+            dismissButton = {
+                TextButton(onClick = { folderDialogKind = null }, enabled = !vm.busy) { Text("Hủy") }
+            },
+        )
+    }
+
+    folderToDelete?.let { (kind, item) ->
+        AlertDialog(
+            onDismissRequest = { folderToDelete = null },
+            title = { Text("Xóa " + item.name + "?") },
+            text = { Text("Thư mục và dữ liệu bên trong sẽ được ẩn khỏi danh sách.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    folderToDelete = null
+                    runAnswerAction { vm.updateFolder(kind, item, null) }
+                }) { Text("Xóa", color = colors.error) }
+            },
+            dismissButton = { TextButton(onClick = { folderToDelete = null }) { Text("Hủy") } },
+        )
+    }
+
+    if (showExamDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!vm.busy) showExamDialog = false },
+            title = { Text("Thêm bài kiểm tra") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Tạo thư mục bài kiểm tra trong lớp và môn hiện chọn.", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = examDraft,
+                        onValueChange = { examDraft = it },
+                        label = { Text("Tên loại bài kiểm tra") },
+                        placeholder = { Text("Ví dụ: Cuối kì 1") },
+                        singleLine = true,
+                        enabled = !vm.busy,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val name = examDraft
+                        examDraft = ""
+                        showExamDialog = false
+                        runAnswerAction {
+                            vm.createExam(name) {
+                                level = 5
+                                showNewKeyForm = false
+                            }
+                        }
+                    },
+                    enabled = !vm.busy && examDraft.isNotBlank(),
+                ) { Text(if (vm.busy) "Đang tạo…" else "Tạo thư mục") }
+            },
+            dismissButton = { TextButton(onClick = { showExamDialog = false }, enabled = !vm.busy) { Text("Hủy") } },
+        )
+    }
+
+    keyToDelete?.let { item ->
+        val code = item.optString("code")
+        AlertDialog(
+            onDismissRequest = { keyToDelete = null },
+            title = { Text("Xóa mã đề " + code + "?") },
+            text = { Text("Đáp án này sẽ bị xóa khỏi bài kiểm tra.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    keyToDelete = null
+                    runAnswerAction { vm.deleteAnswerKey(item) }
+                }) { Text("Xóa", color = colors.error) }
+            },
+            dismissButton = { TextButton(onClick = { keyToDelete = null }) { Text("Hủy") } },
+        )
+    }
+}
+@Composable
+private fun FolderListItem(
+    folder: RemoteOption,
+    selected: Boolean,
+    subtitle: String,
+    enabled: Boolean,
+    onOpen: () -> Unit,
+    onRename: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Surface(
+            modifier = Modifier.weight(1f).heightIn(min = 72.dp),
+            onClick = onOpen,
+            enabled = enabled,
+            shape = MaterialTheme.shapes.large,
+            color = if (selected) colors.primaryContainer else colors.surface,
+            border = BorderStroke(1.dp, if (selected) colors.primary else colors.outlineVariant),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Surface(
+                    modifier = Modifier.size(44.dp),
+                    color = if (selected) colors.surface else colors.secondaryContainer,
+                    shape = MaterialTheme.shapes.medium,
+                ) {
+                    Box(contentAlignment = Alignment.Center) { FolderGlyph() }
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        folder.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (selected) colors.onPrimaryContainer else colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
+                Text(
+                    "›",
+                    color = colors.primary,
+                    style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier.clearAndSetSemantics {},
+                )
+            }
+        }
+        val rename = onRename
+        val delete = onDelete
+        if (rename != null && delete != null) {
+            var expanded by remember(folder.id) { mutableStateOf(false) }
+            Box {
+                TextButton(onClick = { expanded = true }, enabled = enabled) { Text("⋮") }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Đổi tên") },
+                        onClick = { expanded = false; rename() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Xóa") },
+                        onClick = { expanded = false; delete() },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FolderGlyph() {
+    val color = MaterialTheme.colorScheme.primary
+    Canvas(Modifier.size(25.dp)) {
+        val w = size.width
+        val h = size.height
+        val folder = Path().apply {
+            moveTo(w * .08f, h * .2f)
+            lineTo(w * .42f, h * .2f)
+            lineTo(w * .54f, h * .36f)
+            lineTo(w * .92f, h * .36f)
+            lineTo(w * .92f, h * .8f)
+            lineTo(w * .08f, h * .8f)
+            close()
+        }
+        drawPath(folder, color)
     }
 }
 

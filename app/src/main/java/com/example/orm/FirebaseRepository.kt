@@ -9,8 +9,10 @@ import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Source
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.Normalizer
 import java.util.concurrent.TimeUnit
 import java.time.Instant
+import java.util.Locale
 
 data class RemoteOption(val id: String, val name: String)
 
@@ -117,6 +119,41 @@ class FirebaseRepository(
         return options("$parent/subjects/$subject/exams")
     }
 
+    fun createExam(context: AnswerContext, requestedName: String, uid: String): RemoteOption {
+        val name = requestedName.trim()
+        val id = folderSlug(name)
+        check(id.isNotBlank()) { "Tên bài kiểm tra cần có chữ hoặc số." }
+        val subjectId = subjectId(context.subject)
+        val subjectPath = "${context.classPath()}/subjects/$subjectId"
+        val subjectReference = firestore.document(subjectPath)
+        val examReference = firestore.document("$subjectPath/exams/$id")
+        val timestamp = Instant.now().toString()
+        return Tasks.await(firestore.runTransaction { transaction ->
+            val subjectSnapshot = transaction.get(subjectReference)
+            val examSnapshot = transaction.get(examReference)
+            check(!examSnapshot.exists()) { "Bài kiểm tra này đã có trong thư mục." }
+            val subjectFields = mapOf("name" to context.subject, "subject_id" to subjectId)
+            if (subjectSnapshot.exists()) {
+                transaction.update(subjectReference, subjectFields)
+            } else {
+                transaction.set(subjectReference, subjectFields + mapOf(
+                    "created_at" to timestamp, "created_by" to uid,
+                ))
+            }
+            transaction.set(examReference, mapOf(
+                "name" to name,
+                "subject" to context.subject,
+                "subject_id" to subjectId,
+                "academic_year_id" to context.yearId,
+                "grade_id" to context.gradeId,
+                "class_id" to context.classId,
+                "created_at" to timestamp,
+                "created_by" to uid,
+            ))
+            RemoteOption(id, name)
+        }, 25, TimeUnit.SECONDS)
+    }
+
     fun answerKeys(context: AnswerContext): List<JSONObject> {
         val path = "${context.examPath()}/answerKeys"
         return Tasks.await(firestore.collection(path).get(), 25, TimeUnit.SECONDS)
@@ -216,6 +253,13 @@ class FirebaseRepository(
         track == "Tin học ứng dụng" -> "${code}__tin-hoc-ung-dung"
         else -> "${code}__khoa-hoc-may-tinh"
     }
+
+    private fun folderSlug(value: String) = Normalizer.normalize(value, Normalizer.Form.NFD)
+        .replace(Regex("\\p{Mn}+"), "")
+        .lowercase(Locale.ROOT)
+        .replace("đ", "d")
+        .replace(Regex("[^a-z0-9]+"), "-")
+        .trim('-')
 
     private fun jsonMap(value: JSONObject): Map<String, Any?> = buildMap {
         val keys = value.keys()

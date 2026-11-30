@@ -81,6 +81,7 @@ class ScannerViewModel(app: Application) : AndroidViewModel(app) {
     var gradeOptions by mutableStateOf<List<RemoteOption>>(emptyList()); private set
     var classOptions by mutableStateOf<List<RemoteOption>>(emptyList()); private set
     var examOptions by mutableStateOf<List<RemoteOption>>(emptyList()); private set
+    var folderOptionsLoading by mutableStateOf(false); private set
     var answerKeyOptions by mutableStateOf<List<JSONObject>>(emptyList()); private set
     var selectedAnswerKeyId by mutableStateOf(""); private set
     var answerKeysLoading by mutableStateOf(false); private set
@@ -263,6 +264,7 @@ fun signIn(email: String, password: String) {
         accessBlocked = ""
         accessRequestBusy = false
         yearOptions = emptyList(); gradeOptions = emptyList(); classOptions = emptyList(); examOptions = emptyList()
+        folderOptionsLoading = false
         authMessage = ""
         reset()
     }
@@ -343,10 +345,12 @@ private fun connectAccount(user: FirebaseUser) {
     private fun loadYears() {
         val school = schoolId
         if (school.isBlank()) return
+        folderOptionsLoading = true
         firebaseWorker.execute {
             try {
                 val options = firebaseRepository?.years(school).orEmpty()
                 main.post {
+                    folderOptionsLoading = false
                     yearOptions = options
                     val preferred = options.find { it.id == academicYearId } ?: options.firstOrNull()
                     if (preferred == null) {
@@ -355,7 +359,7 @@ private fun connectAccount(user: FirebaseUser) {
                         syncMessage = "Chưa có năm học. Hãy tạo dữ liệu lớp học trên web trước."
                     } else selectYear(preferred.id)
                 }
-            } catch (e: Exception) { main.post { syncMessage = friendlyAuthError(e) } }
+            } catch (e: Exception) { main.post { folderOptionsLoading = false; syncMessage = friendlyAuthError(e) } }
         }
     }
 
@@ -364,6 +368,7 @@ private fun connectAccount(user: FirebaseUser) {
         academicYearId = selected.id; academicYear = selected.name
         gradeId = ""; gradeName = ""; classId = ""; className = ""; examId = ""; exam = ""
         gradeOptions = emptyList(); classOptions = emptyList(); examOptions = emptyList()
+        folderOptionsLoading = true
         saveContextPreferences()
         val school = schoolId
         firebaseWorker.execute {
@@ -371,12 +376,13 @@ private fun connectAccount(user: FirebaseUser) {
                 val options = firebaseRepository?.grades(school, selected.id).orEmpty()
                 main.post {
                     if (academicYearId != selected.id) return@post
+                    folderOptionsLoading = false
                     gradeOptions = options
                     val preferred = options.find { it.id == prefs.getString("grade_id", "") } ?: options.firstOrNull()
                     if (preferred != null) selectGrade(preferred.id)
                     else syncMessage = "Chưa có khối trong năm học này."
                 }
-            } catch (e: Exception) { main.post { syncMessage = friendlyAuthError(e) } }
+            } catch (e: Exception) { main.post { folderOptionsLoading = false; syncMessage = friendlyAuthError(e) } }
         }
     }
 
@@ -385,6 +391,7 @@ private fun connectAccount(user: FirebaseUser) {
         gradeId = selected.id; gradeName = selected.name
         classId = ""; className = ""; examId = ""; exam = ""
         classOptions = emptyList(); examOptions = emptyList()
+        folderOptionsLoading = true
         saveContextPreferences()
         val school = schoolId; val year = academicYearId
         firebaseWorker.execute {
@@ -392,12 +399,13 @@ private fun connectAccount(user: FirebaseUser) {
                 val options = firebaseRepository?.classes(school, year, selected.id).orEmpty()
                 main.post {
                     if (gradeId != selected.id || academicYearId != year) return@post
+                    folderOptionsLoading = false
                     classOptions = options
                     val preferred = options.find { it.id == prefs.getString("class_id", "") } ?: options.firstOrNull()
                     if (preferred != null) selectClass(preferred.id)
                     else syncMessage = "Chưa có lớp trong khối này."
                 }
-            } catch (e: Exception) { main.post { syncMessage = friendlyAuthError(e) } }
+            } catch (e: Exception) { main.post { folderOptionsLoading = false; syncMessage = friendlyAuthError(e) } }
         }
     }
 
@@ -418,20 +426,30 @@ private fun connectAccount(user: FirebaseUser) {
     }
 
     private fun loadExams() {
-        if (schoolId.isBlank() || academicYearId.isBlank() || gradeId.isBlank() || classId.isBlank()) return
+        if (schoolId.isBlank() || academicYearId.isBlank() || gradeId.isBlank() || classId.isBlank()) {
+            folderOptionsLoading = false
+            return
+        }
         val context = AnswerContext(schoolId, academicYearId, academicYear, gradeId, gradeName,
             classId, className, subject, "", "")
+        folderOptionsLoading = true
         firebaseWorker.execute {
             try {
                 val options = firebaseRepository?.exams(context).orEmpty()
                 main.post {
                     if (classId != context.classId || subject != context.subject) return@post
+                    folderOptionsLoading = false
                     examOptions = options
                     val preferred = options.find { it.id == prefs.getString("exam_id", "") } ?: options.firstOrNull()
                     if (preferred != null) selectExam(preferred.id)
                     else syncMessage = "Chưa có bài kiểm tra môn $subject trong lớp $className."
                 }
-            } catch (e: Exception) { main.post { syncMessage = friendlyAuthError(e) } }
+            } catch (e: Exception) {
+                main.post {
+                    if (classId == context.classId && subject == context.subject) folderOptionsLoading = false
+                    syncMessage = friendlyAuthError(e)
+                }
+            }
         }
     }
 
@@ -439,6 +457,46 @@ private fun connectAccount(user: FirebaseUser) {
         val selected = examOptions.find { it.id == id } ?: return
         examId = selected.id; exam = selected.name
         saveContextPreferences()
+    }
+
+    fun createExam(requestedName: String, onCreated: (RemoteOption) -> Unit = {}) {
+        val name = requestedName.trim()
+        if (name.isBlank()) { message = "Nhập tên bài kiểm tra."; return }
+        if (schoolId.isBlank() || academicYearId.isBlank() || gradeId.isBlank() || classId.isBlank() || subject !in allowedSubjects) {
+            message = "Chọn năm học, khối, lớp và môn trước khi thêm bài kiểm tra."
+            return
+        }
+        if (examOptions.any { it.name.equals(name, ignoreCase = true) }) {
+            message = "Bài kiểm tra này đã có trong thư mục."
+            return
+        }
+        val repository = firebaseRepository ?: run { message = "Firebase chưa sẵn sàng."; return }
+        val uid = firebaseUser?.uid ?: run { message = "Đăng nhập trước khi thêm bài kiểm tra."; return }
+        val context = AnswerContext(
+            schoolId, academicYearId, academicYear, gradeId, gradeName, classId, className, subject, "", "",
+        )
+        busy = true
+        message = ""
+        firebaseWorker.execute {
+            try {
+                val created = repository.createExam(context, name, uid)
+                main.post {
+                    busy = false
+                    if (schoolId != context.schoolId || academicYearId != context.yearId ||
+                        gradeId != context.gradeId || classId != context.classId || subject != context.subject) return@post
+                    examOptions = (examOptions.filterNot { it.id == created.id } + created)
+                        .sortedBy { it.name.lowercase(Locale.ROOT) }
+                    selectExam(created.id)
+                    message = "Đã thêm bài kiểm tra “${created.name}”. Bạn có thể tạo mã đề bên dưới."
+                    onCreated(created)
+                }
+            } catch (error: Exception) {
+                main.post {
+                    busy = false
+                    message = error.cause?.message ?: error.message ?: "Không thêm được bài kiểm tra."
+                }
+            }
+        }
     }
 
     private fun saveContextPreferences() {
