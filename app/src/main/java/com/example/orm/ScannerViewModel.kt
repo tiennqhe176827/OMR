@@ -22,6 +22,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -968,6 +969,40 @@ private fun connectAccount(user: FirebaseUser) {
         }
     }
 
+    private fun normalizeImportedAnswerKey(key: JSONObject) {
+        val partOne = key.optJSONObject("phan_1")
+        partOne?.keys()?.asSequence()?.toList()?.forEach { question ->
+            partOne.put(question, normalizeImportedAnswer(partOne.opt(question), "choice"))
+        }
+
+        val partTwo = key.optJSONObject("phan_2")
+        partTwo?.keys()?.asSequence()?.toList()?.forEach { question ->
+            val answers = partTwo.optJSONObject(question) ?: return@forEach
+            answers.keys().asSequence().toList().forEach { letter ->
+                answers.put(letter, normalizeImportedAnswer(answers.opt(letter), "truth"))
+            }
+        }
+
+        val partThree = key.optJSONObject("phan_3")
+        partThree?.keys()?.asSequence()?.toList()?.forEach { question ->
+            partThree.put(question, normalizeImportedAnswer(partThree.opt(question), "short"))
+        }
+    }
+
+    private fun normalizeImportedAnswer(value: Any?, kind: String): Any? {
+        val text = value as? String ?: return value
+        val cleaned = text.replace(Regex("[\\u200B-\\u200D\\uFEFF]"), "").trim()
+        return when (kind) {
+            "choice" -> cleaned.uppercase(Locale.ROOT)
+            "truth" -> when (cleaned.lowercase(Locale.ROOT)) {
+                "đ", "đúng", "d", "dung" -> "Dung"
+                "s", "sai" -> "Sai"
+                else -> cleaned
+            }
+            else -> cleaned
+        }
+    }
+
     fun importKey(text: String) {
         pause()
         val context = answerContextOrNull() ?: run { message = "Chọn lớp và bài kiểm tra trước khi nhập JSON."; return }
@@ -990,6 +1025,7 @@ private fun connectAccount(user: FirebaseUser) {
                     imported.put("code", sourceCode.toString())
                 }
                 context.fields().keys().asSequence().forEach { field -> imported.put(field, context.fields().get(field)) }
+                normalizeImportedAnswerKey(imported)
                 val validated = bridge.callAttr("validate_key_json", imported.toString()).toString()
                 main.post {
                     busy = false
