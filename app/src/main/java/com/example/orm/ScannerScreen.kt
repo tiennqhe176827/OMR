@@ -61,6 +61,7 @@ import org.json.JSONObject
 fun ScannerApp(vm: ScannerViewModel = viewModel()) {
     val context = LocalContext.current
     var route by rememberSaveable { mutableStateOf("home") }
+    var studentMode by rememberSaveable { mutableStateOf(false) }
     var permission by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
     var requested by rememberSaveable { mutableStateOf(false) }
     val request = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { permission = it; requested = true }
@@ -91,12 +92,16 @@ fun ScannerApp(vm: ScannerViewModel = viewModel()) {
             } catch (e: Exception) { android.os.Handler(context.mainLooper).post { vm.message = "Lỗi nhập: ${e.message}" } }
         }
     }
+    if (studentMode) {
+        StudentScanScreen(onBack = { studentMode = false })
+        return
+    }
     if (!vm.firebaseConfigured) {
         FirebaseSetupScreen(vm.authMessage)
         return
     }
     if (vm.firebaseUser == null) {
-        LoginScreen(vm)
+        LoginScreen(vm, onStudent = { studentMode = true })
         return
     }
     if (vm.authBusy) {
@@ -252,7 +257,7 @@ fun FirebaseSetupScreen(message: String) {
 }
 
 @Composable
-fun LoginScreen(vm: ScannerViewModel) {
+fun LoginScreen(vm: ScannerViewModel, onStudent: () -> Unit) {
     var registering by rememberSaveable { mutableStateOf(false) }
     var displayName by rememberSaveable { mutableStateOf("") }
     var schoolCode by rememberSaveable { mutableStateOf("") }
@@ -301,6 +306,10 @@ fun LoginScreen(vm: ScannerViewModel) {
         TextButton(onClick = { registering = !registering; localError = ""; vm.clearAuthMessage() }, enabled = !vm.authBusy,
             modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 5.dp)) {
             Text(if (registering) "Đã có tài khoản? Đăng nhập" else "Chưa có tài khoản? Đăng ký")
+        }
+        if (!registering) OutlinedButton(onClick = onStudent, enabled = !vm.authBusy,
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp).heightIn(min = 48.dp)) {
+            Text("Chấm phiếu cho học sinh")
         }
         if (registering) Text("Tài khoản mới cần được quản trị viên gán trường và vai trò trước khi truy cập dữ liệu.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

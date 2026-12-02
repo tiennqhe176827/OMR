@@ -8,6 +8,11 @@ if (file("google-services.json").exists()) {
     apply(plugin = "com.google.gms.google-services")
 }
 
+val studentWebOrigin = providers.gradleProperty("omrStudentWebOrigin").orElse("").get().trim().trimEnd('/')
+require(studentWebOrigin.isEmpty() || Regex("https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?").matches(studentWebOrigin)) {
+    "omrStudentWebOrigin must be the HTTPS origin of the OMR web project."
+}
+
 android {
     namespace = "com.example.orm"
     compileSdk {
@@ -20,6 +25,7 @@ android {
         targetSdk = 37
         versionCode = 17
         versionName = "1.17"
+        buildConfigField("String", "STUDENT_WEB_ORIGIN", "\"$studentWebOrigin\"")
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64") }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -38,6 +44,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -61,6 +68,7 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$cameraVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraVersion")
     implementation("androidx.camera:camera-view:$cameraVersion")
+    implementation("com.google.zxing:core:3.5.3")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation(platform(libs.androidx.compose.bom))

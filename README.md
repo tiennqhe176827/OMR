@@ -2,6 +2,8 @@
 
 ## Web quản lý đáp án và đăng nhập Firebase
 
+Với luồng học sinh, build APK với `-PomrStudentWebOrigin=https://dia-chi-web-cua-truong`. Học sinh bấm **Chấm phiếu cho học sinh** ở màn hình đăng nhập, quét QR do giáo viên chiếu rồi chụp phiếu. App đọc ô tô, gửi ảnh và dữ liệu nhận diện tới API Node của web; đáp án chuẩn ở máy chủ. Xem cách bật tính năng tại `../ORM-WEB/README.md`.
+
 Ứng dụng có trang chủ sau đăng nhập với các mục **Chấm bài**, **Quản lý đáp án** và **Lịch sử kết quả**. Dự án web React nằm riêng ở thư mục ngang hàng `../ORM-WEB/`; dữ liệu đáp án được phân cấp theo năm học → khối → lớp → môn → bài kiểm tra → mã đề. App tải đáp án theo đúng ngữ cảnh này, lưu bản cục bộ để tiếp tục chấm khi ngoại tuyến, và ghim điểm ở đầu màn kết quả.
 
 Thiết lập Firebase theo [FIREBASE_SETUP.md](FIREBASE_SETUP.md). Web cần `../ORM-WEB/.env.local`; Android cần `app/google-services.json`. Cấu hình mẫu và Firestore Security Rules nằm trong thư mục gốc của dự án Android. Tài khoản giáo viên và liên kết `users/{uid}` với trường được quản trị viên cấp qua Firebase Console.
