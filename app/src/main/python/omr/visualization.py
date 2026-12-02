@@ -310,7 +310,7 @@ def _add_score_header(canvas, result):
     return cv2.vconcat([header, canvas])
 
 
-def draw_graded_answers(image, result):
+def draw_graded_answers(image, result, *, include_summary=True):
     """Show the score and distinguish verified errors from undecided answers."""
     canvas = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
     details = {(d['section'], str(d['question'])): d
@@ -331,4 +331,4 @@ def draw_graded_answers(image, result):
             else:
                 group = groups.get(f'{prefix}:Q{question}', {})
                 _draw_graded_entry(canvas, answer, detail, [group])
-    return _add_score_header(canvas, result)
+    return _add_score_header(canvas, result) if include_summary else canvas
