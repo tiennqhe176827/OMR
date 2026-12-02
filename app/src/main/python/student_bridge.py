@@ -3,10 +3,8 @@ import base64
 import cv2
 import numpy as np
 
-from android_bridge import SHEET_TEMPLATES, dumps
 from omr.local_warp import warp_with_mesh
 from omr.perspective import warp_sheet
-from omr.pipeline import process_exam_sheet
 
 
 def _decision(decision, value_field):
@@ -30,20 +28,10 @@ def _export_photo(frame):
     return None
 
 
-def recognize(path, template):
-    frame = cv2.imread(path)
-    if frame is None:
-        return dumps({'error': 'Không đọc được ảnh. Hãy chụp lại.'})
-    height, width = frame.shape[:2]
-    if max(height, width) > 3500:
-        scale = 3500 / max(height, width)
-        frame = cv2.resize(frame, (round(width * scale), round(height * scale)), interpolation=cv2.INTER_AREA)
-    result, _ = process_exam_sheet(frame, SHEET_TEMPLATES[template])
-    if result.get('status') != 'ok':
-        return dumps({'error': 'Chưa đọc được phiếu. Hãy chụp rõ, đủ bốn góc và dùng đúng mẫu phiếu.'})
+def build_submission(frame, result):
     code = result.get('student', {}).get('ma_de', {})
     if code.get('status') != 'ok' or not code.get('value'):
-        return dumps({'error': 'Chưa đọc rõ mã đề. Hãy chụp lại để thấy đủ vùng mã đề.'})
+        return {'error': 'Chưa đọc rõ mã đề. Hãy chụp lại để thấy đủ vùng mã đề.'}
 
     alignment = result['alignment']
     width, height = (alignment['canonical_size'][axis] for axis in ('width', 'height'))
@@ -54,7 +42,7 @@ def recognize(path, template):
         sheet = warp_sheet(frame, np.asarray(alignment['original_to_canonical']), (width, height))
     photo = _export_photo(sheet)
     if not photo:
-        return dumps({'error': 'Không chuẩn bị được ảnh phiếu. Hãy chụp lại.'})
+        return {'error': 'Không chuẩn bị được ảnh phiếu. Hãy chụp lại.'}
 
     decisions = {f'P1:Q{question}': _decision(answer, 'answer') for question, answer in result['phan_1'].items()}
     decisions.update({f'P2:Q{question}:{field}': _decision(answer, 'answer')
@@ -71,5 +59,5 @@ def recognize(path, template):
                                       round(float(bubble['center_canonical'][1]) / height, 6),
                                       round(float(bubble['radius_px']) / width, 6)]
                              for symbol, bubble in measurement.get('bubble_scores', {}).items()}
-    return dumps({'code': code['value'], 'decisions': decisions, 'points': points,
-                  'photo': photo, 'aspect': round(height / width, 6)})
+    return {'code': code['value'], 'decisions': decisions, 'points': points,
+            'photo': photo, 'aspect': round(height / width, 6)}

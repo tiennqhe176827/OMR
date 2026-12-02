@@ -4,83 +4,83 @@
     "status": "ok",
     "error": null,
     "mismatches_from_baseline": [],
-    "elapsed_seconds": 0.4038645999989967
+    "elapsed_seconds": 1.3087970000015048
   },
   {
     "scene": "camera_limited_y",
     "status": "ok",
     "error": null,
     "mismatches_from_baseline": [],
-    "elapsed_seconds": 0.40715740000086953
+    "elapsed_seconds": 0.6762326000025496
   },
   {
     "scene": "paper_1000_background_25",
     "status": "ok",
     "error": null,
     "mismatches_from_baseline": [],
-    "elapsed_seconds": 0.39377909999893745
+    "elapsed_seconds": 1.1493166000000201
   },
   {
     "scene": "paper_1000_background_25_shadow",
     "status": "ok",
     "error": null,
     "mismatches_from_baseline": [],
-    "elapsed_seconds": 0.3917562000006001
+    "elapsed_seconds": 1.099344199999905
   },
   {
     "scene": "paper_1000_background_120",
     "status": "ok",
     "error": null,
     "mismatches_from_baseline": [],
-    "elapsed_seconds": 0.39558000000033644
+    "elapsed_seconds": 1.1940818000002764
   },
   {
     "scene": "paper_1000_background_120_shadow",
     "status": "ok",
     "error": null,
     "mismatches_from_baseline": [],
-    "elapsed_seconds": 0.39512329999888607
+    "elapsed_seconds": 1.1663918000012927
   },
   {
     "scene": "paper_1400_background_25",
     "status": "ok",
     "error": null,
     "mismatches_from_baseline": [],
-    "elapsed_seconds": 1.1753501999992295
+    "elapsed_seconds": 0.8518476999997802
   },
   {
     "scene": "paper_1400_background_25_shadow",
     "status": "ok",
     "error": null,
     "mismatches_from_baseline": [],
-    "elapsed_seconds": 1.2716572000008455
+    "elapsed_seconds": 0.89641599999959
   },
   {
     "scene": "paper_1400_background_120",
     "status": "ok",
     "error": null,
     "mismatches_from_baseline": [],
-    "elapsed_seconds": 1.3165684000014153
+    "elapsed_seconds": 0.7624021999981778
   },
   {
     "scene": "paper_1400_background_120_shadow",
     "status": "ok",
     "error": null,
     "mismatches_from_baseline": [],
-    "elapsed_seconds": 1.3496481999991374
+    "elapsed_seconds": 0.8055658000012045
   },
   {
     "scene": "perspective_dark_table",
     "status": "ok",
     "error": null,
     "mismatches_from_baseline": [],
-    "elapsed_seconds": 1.3133158000000549
+    "elapsed_seconds": 1.0836923999995633
   },
   {
     "scene": "perspective_shadow",
     "status": "ok",
     "error": null,
     "mismatches_from_baseline": [],
-    "elapsed_seconds": 1.2325044999997772
+    "elapsed_seconds": 1.144740499999898
   }
 ]

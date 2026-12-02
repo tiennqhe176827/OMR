@@ -53,9 +53,21 @@ class ScannerViewModel(app: Application) : AndroidViewModel(app) {
     var diagnosticStatus by mutableStateOf(""); private set
     @Volatile var scanning = false
     @Volatile private var manualRequested = false
+    @Volatile private var studentCaptureHandler: ((JSONObject) -> Unit)? = null
+    private var studentSheetTemplate: String? = null
+    var studentScanReady by mutableStateOf(false); private set
     var manualPending by mutableStateOf(false); private set
     private val isProcessing = java.util.concurrent.atomic.AtomicBoolean(false)
     private var yBuffer: ByteArray? = null
+    private var previewYBuffer: ByteArray? = null
+    private var previewRowScratch: ByteArray? = null
+    private val motionMonitor = HandMotionMonitor(app)
+    private var autoRetryCount = 0
+    private val maxAutoRetries = 2
+    private var lastFocusNudgeNs = 0L
+    private var hadSheetInFrame = false
+    var focusRequestTrigger by mutableStateOf(0); private set
+    var focusTargetNorm by mutableStateOf<Pair<Float, Float>?>(null); private set
     var overlayCorners by mutableStateOf<List<Float>?>(null); private set
     var overlayHits by mutableStateOf<List<Float?>>(emptyList()); private set
     var overlayState by mutableStateOf(""); private set
@@ -675,6 +687,7 @@ private fun connectAccount(user: FirebaseUser) {
 
     fun readNow() {
         if (!ready || busy || manualPending || capturedPreview != null) return
+        if (studentSheetTemplate != null && !studentScanReady) return
         manualRequested = true
         manualPending = true
         scanning = true
@@ -702,8 +715,63 @@ private fun connectAccount(user: FirebaseUser) {
 
     fun reset() {
         pause()
+        val token = generation.incrementAndGet()
+        clearScanState()
+        val studentTemplate = studentSheetTemplate
+        busy = studentTemplate != null
+        worker.execute {
+            try {
+                if (ready) {
+                    if (studentTemplate == null) scanner.callAttr("reset")
+                    else scanner.callAttr("set_template", studentTemplate)
+                }
+                main.post { if (generation.get() == token) {
+                    busy = false
+                    scanning = ready
+                    studentScanReady = ready && studentTemplate != null
+                } }
+            } catch (e: Exception) {
+                main.post { if (generation.get() == token) {
+                    busy = false
+                    message = "Không mở được mẫu phiếu. Hãy bấm Quét lại."
+                } }
+            }
+        }
+    }
+
+    fun startStudentScan(template: String, onCapture: (JSONObject) -> Unit) {
+        if (!ready) return
+        studentCaptureHandler = onCapture
+        studentSheetTemplate = template
+        reset()
+    }
+
+    fun stopStudentScan() {
+        if (studentCaptureHandler == null) return
+        pause()
         generation.incrementAndGet()
+        studentCaptureHandler = null
+        studentSheetTemplate = null
+        clearScanState()
+        val teacherTemplate = sheetTemplate
+        worker.execute { if (ready) scanner.callAttr("set_template", teacherTemplate) }
+    }
+
+    fun setCameraActive(active: Boolean) {
+        if (active) motionMonitor.start() else motionMonitor.stop()
+    }
+
+    private fun maybeNudgeFocus(cx: Float, cy: Float, force: Boolean = false) {
+        val now = SystemClock.elapsedRealtimeNanos()
+        if (!force && now - lastFocusNudgeNs < 2_200_000_000L) return
+        lastFocusNudgeNs = now
+        focusTargetNorm = cx.coerceIn(0.1f, 0.9f) to cy.coerceIn(0.1f, 0.9f)
+        focusRequestTrigger++
+    }
+
+    private fun clearScanState() {
         busy = false
+        studentScanReady = false
         result = null; gridPath = null
         capturedPreview = null
         diagnosticStatus = ""
@@ -712,12 +780,9 @@ private fun connectAccount(user: FirebaseUser) {
         overlayState = ""
         overlayAspect = 0f
         captureTriggered = false
+        autoRetryCount = 0
+        hadSheetInFrame = false
         message = "Đưa toàn bộ phiếu vào camera."
-        val token = generation.get()
-        worker.execute {
-            if (ready) scanner.callAttr("reset")
-            main.post { if (generation.get() == token) scanning = ready }
-        }
     }
 
     @Volatile private var captureTriggered = false
@@ -735,32 +800,36 @@ private fun connectAccount(user: FirebaseUser) {
             val manual = manualRequested
             if (manual) manualRequested = false
 
-            val plane = frame.planes[0]
-            val buffer = plane.buffer.duplicate()
-            val base = buffer.position()
-            // ViewPort gives Preview and Analysis the same sensor crop. Pack only
-            // that crop so Python coordinates map directly onto PreviewView.
             val crop = frame.cropRect
             val cropWidth = crop.width()
             val cropHeight = crop.height()
-            val size = cropWidth * cropHeight
-            if (yBuffer == null || yBuffer!!.size != size) yBuffer = ByteArray(size)
-            val packed = yBuffer!!
-            for (y in 0 until cropHeight) {
-                val row = base + (crop.top + y) * plane.rowStride + crop.left * plane.pixelStride
-                if (plane.pixelStride == 1) {
-                    buffer.position(row)
-                    buffer.get(packed, y * cropWidth, cropWidth)
-                } else {
-                    for (x in 0 until cropWidth) packed[y * cropWidth + x] = buffer.get(row + x * plane.pixelStride)
-                }
+            val motion = motionMonitor.currentMotion().toDouble()
+
+            // Fast path: send downsampled Y preview (~768px) for tracking and copy full-res only when needed.
+            val (preview, scratch) = CameraScanConfig.downsampleYPlane(
+                frame, CameraScanConfig.PREVIEW_DETECT_MAX_DIM, previewYBuffer, previewRowScratch)
+            previewYBuffer = preview.bytes
+            previewRowScratch = scratch
+
+            val previewResponse = JSONObject(scanner.callAttr(
+                "observe_preview", preview.bytes, preview.width, preview.height,
+                frame.imageInfo.rotationDegrees, frame.imageInfo.timestamp, manual, motion,
+            ).toString())
+
+            val response = if (previewResponse.optBoolean("want_full_frame", false)) {
+                val packed = CameraScanConfig.packFullYPlane(frame, yBuffer)
+                yBuffer = packed
+                JSONObject(scanner.callAttr(
+                    "submit_full_frame", packed, cropWidth, cropHeight,
+                    frame.imageInfo.rotationDegrees, frame.imageInfo.timestamp, manual, motion,
+                ).toString())
+            } else {
+                previewResponse
             }
-            // Python owns a full-resolution copy before it returns "captured".
-            // There is no second exposure or asynchronous still-camera callback.
-            val response = JSONObject(scanner.callAttr("observe_and_capture", packed, cropWidth, cropHeight,
-                frame.imageInfo.rotationDegrees, frame.imageInfo.timestamp, manual).toString())
+
             val state = response.optString("state", "")
             val shouldCapture = state == "captured" && !captureTriggered
+            val triggerManual = manual || response.optJSONObject("capture")?.optString("trigger") == "manual"
             val frozenPreview = if (shouldCapture) {
                 BitmapFactory.decodeFile(response.getString("preview_path"))
                     ?: error("Không mở được ảnh vừa giữ.")
@@ -801,19 +870,29 @@ private fun connectAccount(user: FirebaseUser) {
                 } else {
                     overlayCorners = null
                 }
+                val sheetVisible = state in listOf("locked", "page_detected", "stabilizing")
+                if (sheetVisible && !hadSheetInFrame && !shouldCapture) {
+                    val c = overlayCorners
+                    if (c != null && c.size == 8) {
+                        maybeNudgeFocus((c[0] + c[2] + c[4] + c[6]) / 4f, (c[1] + c[3] + c[5] + c[7]) / 4f)
+                    } else {
+                        maybeNudgeFocus(0.5f, 0.5f)
+                    }
+                }
+                hadSheetInFrame = sheetVisible
                 if (shouldCapture) {
                     overlayState = "captured"
                     diagnosticStatus = ""
                     busy = true
                     manualPending = false
                     capturedPreview = frozenPreview
-                    message = "Đã giữ ảnh — bạn có thể di chuyển máy. Đang đọc phiếu…"
+                    message = "Đã giữ ảnh nét nhất — đang đọc phiếu…"
                     val latency = (SystemClock.elapsedRealtimeNanos() - began) / 1_000_000.0
                     android.util.Log.i("OMRCapture", "frozen_ui_ms=$latency size=${cropWidth}x${cropHeight}")
                 }
             }
             if (shouldCapture) worker.execute {
-                if (token == generation.get()) processCaptured(token)
+                if (token == generation.get()) processCaptured(token, triggerManual)
             }
         } catch (e: Exception) {
             scanning = false
@@ -824,28 +903,61 @@ private fun connectAccount(user: FirebaseUser) {
         }
     }
 
-    /** Process only the owned frame; camera movement cannot change these pixels. */
-    private fun processCaptured(token: Int) {
+    /** Process only the retained candidate frames; camera movement cannot change these pixels. */
+    private fun processCaptured(token: Int, wasManual: Boolean) {
         try {
-            val response = JSONObject(scanner.callAttr("analyze_captured").toString())
+            val studentHandler = studentCaptureHandler
+            val response = JSONObject(scanner.callAttr("analyze_captured", studentHandler != null).toString())
             main.post {
                 if (token != generation.get()) return@post
                 busy = false
                 manualPending = false; scanning = false
                 message = response.optString("message", message)
                 val error = response.opt("error")
+                val errorCode = (error as? JSONObject)?.optString("code", "").orEmpty()
                 diagnosticStatus = when (error) {
                     is JSONObject -> error.optString("code") + ": " + error.optString("message")
                     is String -> error
                     else -> ""
                 }
                 if (response.optString("state") == "result") {
+                    autoRetryCount = 0
+                    if (studentHandler != null) {
+                        message = "Đã đọc phiếu. Đang gửi kết quả…"
+                        studentHandler(response.getJSONObject("submission"))
+                        return@post
+                    }
                     scanning = false
                     result = response.getJSONObject("result")
                     gridPath = response.getString("grid_path")
                     message = "Đã đọc phiếu. Kiểm tra các ô chưa rõ trước khi dùng kết quả."
                     grade()
+                } else if (!wasManual && response.optBoolean("retryable", false) && autoRetryCount < maxAutoRetries) {
+                    autoRetryCount++
+                    captureTriggered = false
+                    capturedPreview = null
+                    overlayState = "searching"
+                    overlayCorners = null
+                    overlayHits = emptyList()
+                    hadSheetInFrame = false
+                    message = if (errorCode == "image_too_blurry") {
+                        maybeNudgeFocus(0.5f, 0.5f, force = true)
+                        "Ảnh vừa mờ — đang tự lấy nét lại…"
+                    } else {
+                        "Ảnh hơi rung — đang tự chụp lại…"
+                    }
+                    worker.execute {
+                        if (token == generation.get()) {
+                            scanner.callAttr("continue_scanning")
+                            main.post {
+                                if (token == generation.get() && capturedPreview == null && result == null && !busy) {
+                                    scanning = true
+                                }
+                            }
+                        }
+                    }
                 } else {
+                    autoRetryCount = 0
                     captureTriggered = false
                     overlayState = "searching"
                     overlayCorners = null
@@ -857,6 +969,7 @@ private fun connectAccount(user: FirebaseUser) {
         } catch (e: Exception) {
             main.post {
                 if (token == generation.get()) {
+                    autoRetryCount = 0
                     captureTriggered = false
                     manualPending = false
                     busy = false
@@ -1139,6 +1252,7 @@ private fun connectAccount(user: FirebaseUser) {
 
     override fun onCleared() {
         profileListener?.remove()
+        motionMonitor.stop()
         pause()
         worker.shutdown()
         firebaseWorker.shutdown()

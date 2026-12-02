@@ -15,6 +15,8 @@ class MarkerConfig:
     min_local_contrast: float = 0.25
     min_local_darkness_delta: float = 25.0
     min_solid_ink_fraction: float = 0.85
+    min_absolute_local_contrast: float = 0.08
+    min_absolute_darkness_delta: float = 10.0
     polygon_epsilon: float = 0.05
     min_quadrilateral_area_ratio: float = 0.85
     size_ratio: float = 2.5
@@ -69,6 +71,9 @@ class GeometryConfig:
     grid_max_displacement: float = 18.0
     grid_max_linear_change: float = 0.10
     grid_ecc_blur_kernel: int = 3
+    grid_fallback_max_displacement: float = 8.0
+    grid_fallback_min_correlation: float = 0.65
+    grid_refine_above_error: float = 2.0
     alignment_edge_max: float = 3.0
     min_aux_markers: int = 2
     required_aux_fraction: float = 0.75

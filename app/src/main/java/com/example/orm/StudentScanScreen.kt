@@ -4,23 +4,17 @@ import android.Manifest
 import android.app.Application
 import android.content.pm.PackageManager
 import android.os.SystemClock
-import android.util.Size
-import android.view.Surface as AndroidSurface
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageCapture
-import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
-import androidx.camera.core.resolutionselector.AspectRatioStrategy
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -30,6 +24,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -38,7 +34,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewModelScope
-import com.chaquo.python.Python
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.ReaderException
@@ -49,7 +44,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -75,7 +69,6 @@ class StudentScanViewModel(app: Application) : AndroidViewModel(app) {
     var busy by mutableStateOf(false); private set
     var error by mutableStateOf(""); private set
     var canResend by mutableStateOf(false); private set
-    var triedPhoto by mutableStateOf(false); private set
 
     private fun receipt(roundId: String): String = receipts.getString(roundId, null) ?: ByteArray(24)
         .also { SecureRandom().nextBytes(it) }
@@ -85,7 +78,7 @@ class StudentScanViewModel(app: Application) : AndroidViewModel(app) {
     fun reset() {
         generation++
         round = null; score = null; status = "not_submitted"
-        busy = false; error = ""; draft = null; canResend = false; triedPhoto = false
+        busy = false; clearPhotoError()
     }
 
     fun join(qr: String) {
@@ -115,44 +108,15 @@ class StudentScanViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun takePhoto(capture: ImageCapture) {
+    fun clearPhotoError() {
+        error = ""; draft = null; canResend = false
+    }
+
+    fun submitCaptured(payload: JSONObject) {
         val session = round ?: return
         if (busy || !session.open || status != "not_submitted") return
-        val app = getApplication<Application>()
-        val photo = try { File.createTempFile("student-sheet-", ".jpg", app.cacheDir) }
-        catch (failure: IOException) { error = "Không tạo được ảnh chụp. Hãy thử lại."; return }
-        val token = generation
-        busy = true; triedPhoto = true; error = ""; draft = null; canResend = false
-        try {
-            capture.takePicture(ImageCapture.OutputFileOptions.Builder(photo).build(), app.mainExecutor,
-                object : ImageCapture.OnImageSavedCallback {
-                    override fun onError(exception: ImageCaptureException) {
-                        photo.delete()
-                        if (generation == token) { busy = false; error = "Không chụp được ảnh. Hãy thử lại." }
-                    }
-
-                    override fun onImageSaved(result: ImageCapture.OutputFileResults) {
-                        if (generation != token) { photo.delete(); return }
-                        viewModelScope.launch {
-                            try {
-                                val recognized = withContext(Dispatchers.IO) {
-                                    val module = Python.getInstance().getModule("student_bridge")
-                                    JSONObject(module.callAttr("recognize", photo.absolutePath, session.template).toString())
-                                }
-                                if (generation != token) return@launch
-                                val issue = recognized.optString("error")
-                                if (issue.isNotBlank()) throw SubmissionError(issue, 422)
-                                draft = recognized.put("receipt", receipt(session.id))
-                                deliver(session.id, token, recognized)
-                            } catch (failure: CancellationException) { throw failure }
-                            catch (failure: Exception) { if (generation == token) error = friendly(failure) }
-                            finally { photo.delete(); if (generation == token) busy = false }
-                        }
-                    }
-                })
-        } catch (failure: RuntimeException) {
-            photo.delete(); busy = false; error = "Không chụp được ảnh. Hãy thử lại."
-        }
+        draft = payload.put("receipt", receipt(session.id))
+        resend()
     }
 
     fun resend() {
@@ -179,7 +143,9 @@ class StudentScanViewModel(app: Application) : AndroidViewModel(app) {
             if (generation != token) return
             canResend = failure !is SubmissionError || failure.status >= 500
             if (!canResend) draft = null
-            if (failure is SubmissionError && failure.status == 409 && failure.message?.contains("ngừng nhận") == true) {
+            if (failure is SubmissionError && failure.status == 409 && failure.message?.let {
+                    it.contains("ngừng nhận") || it.contains("quét lại QR")
+                } == true) {
                 round = round?.copy(open = false)
             }
             error = friendly(failure)
@@ -229,19 +195,22 @@ class StudentScanViewModel(app: Application) : AndroidViewModel(app) {
 }
 
 @Composable
-fun StudentScanScreen(onBack: () -> Unit, vm: StudentScanViewModel = viewModel()) {
+fun StudentScanScreen(scanner: ScannerViewModel, onBack: () -> Unit, vm: StudentScanViewModel = viewModel()) {
     val context = LocalContext.current
     val session = vm.round
-    var capture by remember { mutableStateOf<ImageCapture?>(null) }
     var permission by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
     var cameraError by remember { mutableStateOf("") }
     val permissionRequest = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { permission = it }
     val leave = { vm.reset(); onBack() }
     BackHandler(onBack = leave)
 
-    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        TextButton(onClick = leave) { Text("‹  Đăng nhập") }
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            TextButton(onClick = leave) { Text("‹  Đăng nhập") }
+            if (session?.open == true && vm.status == "not_submitted") TextButton(
+                onClick = vm::reset, enabled = !vm.busy && !scanner.busy) { Text("Quét QR khác") }
+        }
         Text(session?.title ?: "Chấm phiếu cho học sinh", style = MaterialTheme.typography.headlineSmall)
         if (session != null) Text(session.className, style = MaterialTheme.typography.bodyMedium)
         if (vm.error.isNotBlank()) Text(vm.error, color = MaterialTheme.colorScheme.error)
@@ -262,48 +231,67 @@ fun StudentScanScreen(onBack: () -> Unit, vm: StudentScanViewModel = viewModel()
             }
             BuildConfig.STUDENT_WEB_ORIGIN.isBlank() -> Text("Bản cài đặt này chưa có địa chỉ web OMR. Hãy liên hệ giáo viên.")
             session != null && !session.open -> {
-                Text("Đợt này đã ngừng nhận phiếu.")
+                if (vm.error.isBlank()) Text("Đợt này đã ngừng nhận phiếu.")
                 OutlinedButton(onClick = vm::reset) { Text("Quét mã QR khác") }
             }
             !permission -> {
                 Text("Cho phép camera để quét QR và chụp phiếu.")
                 Button(onClick = { permissionRequest.launch(Manifest.permission.CAMERA) }) { Text("Cho phép camera") }
             }
-            cameraError.isNotBlank() -> Text(cameraError, color = MaterialTheme.colorScheme.error)
+            session == null && cameraError.isNotBlank() -> Text(cameraError, color = MaterialTheme.colorScheme.error)
             session == null && vm.busy -> Text("Đang mở bài kiểm tra…")
             session == null && vm.error.isNotBlank() -> OutlinedButton(onClick = vm::reset) { Text("Quét lại mã QR") }
-            else -> {
-                val scanningQr = session == null
-                Text(if (scanningQr) "Đưa mã QR giáo viên chiếu vào khung." else "Đưa cả bốn góc phiếu vào khung rồi chụp.")
-                key(scanningQr) {
-                    StudentCamera(scanningQr, Modifier.weight(1f).fillMaxWidth(), vm::join,
-                        onCapture = { capture = it }, onError = { cameraError = it })
-                }
-                if (!scanningQr) {
-                    if (vm.canResend) Button(onClick = vm::resend, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) { Text("Gửi lại phiếu") }
-                    Button(onClick = { capture?.let(vm::takePhoto) }, enabled = capture != null && !vm.busy,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
-                        Text(if (vm.busy) "Đang đọc và gửi phiếu…" else if (vm.triedPhoto) "Chụp lại" else "Chụp phiếu")
-                    }
-                }
+            session == null -> {
+                Text("Đưa mã QR giáo viên chiếu vào khung.")
+                StudentQrCamera(Modifier.weight(1f).fillMaxWidth(), vm::join, onError = { cameraError = it })
             }
+            !scanner.ready -> Text(scanner.message, style = MaterialTheme.typography.bodyMedium)
+            else -> StudentSheetCamera(session, scanner, vm, Modifier.weight(1f).fillMaxWidth())
         }
     }
 }
 
 @Composable
-private fun StudentCamera(scanningQr: Boolean, modifier: Modifier, onQr: (String) -> Unit,
-                          onCapture: (ImageCapture?) -> Unit, onError: (String) -> Unit) {
+private fun StudentSheetCamera(session: StudentRound, scanner: ScannerViewModel, vm: StudentScanViewModel, modifier: Modifier) {
+    DisposableEffect(scanner, session.id, session.template) {
+        scanner.startStudentScan(session.template, vm::submitCaptured)
+        onDispose { scanner.stopStudentScan() }
+    }
+    val frozen = scanner.capturedPreview
+    val busy = scanner.busy || vm.busy
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (frozen != null) {
+            Image(frozen.asImageBitmap(), contentDescription = "Ảnh phiếu đã giữ", contentScale = ContentScale.Fit,
+                modifier = Modifier.weight(1f).fillMaxWidth().background(Color.Black))
+        } else {
+            CameraPanel(scanner, Modifier.weight(1f).fillMaxWidth())
+        }
+        Text(if (vm.busy) "Đang gửi phiếu…" else scanner.message, style = MaterialTheme.typography.bodySmall)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (vm.canResend) {
+                Button(onClick = vm::resend, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 50.dp)) { Text("Gửi lại phiếu") }
+            } else {
+                Button(onClick = scanner::readNow, enabled = scanner.studentScanReady && !busy && !scanner.manualPending && frozen == null,
+                    modifier = Modifier.weight(1f).heightIn(min = 50.dp)) {
+                    Text(if (scanner.manualPending) "Đang giữ ảnh…" else "Chụp phiếu")
+                }
+            }
+            OutlinedButton(onClick = { vm.clearPhotoError(); scanner.reset() }, enabled = !busy) { Text("Quét lại") }
+        }
+    }
+}
+
+@Composable
+private fun StudentQrCamera(modifier: Modifier, onQr: (String) -> Unit, onError: (String) -> Unit) {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     val qrCallback by rememberUpdatedState(onQr)
-    val captureCallback by rememberUpdatedState(onCapture)
     val errorCallback by rememberUpdatedState(onError)
     val view = remember { PreviewView(context).apply {
         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         scaleType = PreviewView.ScaleType.FIT_CENTER
     } }
-    DisposableEffect(view, owner, scanningQr) {
+    DisposableEffect(view, owner) {
         val executor = Executors.newSingleThreadExecutor()
         val finder = QRCodeReader()
         val accepted = AtomicBoolean()
@@ -312,15 +300,8 @@ private fun StudentCamera(scanningQr: Boolean, modifier: Modifier, onQr: (String
         var provider: ProcessCameraProvider? = null
         var disposed = false
         val preview = Preview.Builder().build().also { it.setSurfaceProvider(view.surfaceProvider) }
-        val analysis = if (scanningQr) ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build() else null
-        val capture = if (scanningQr) null else ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-            .setResolutionSelector(ResolutionSelector.Builder()
-                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                .setResolutionStrategy(ResolutionStrategy(Size(2560, 1920), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
-                .build())
-            .build()
-        analysis?.setAnalyzer(executor) { frame ->
+        val analysis = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+        analysis.setAnalyzer(executor) { frame ->
             try {
                 val now = SystemClock.elapsedRealtime()
                 if (!accepted.get() && now - lastScan >= 120) {
@@ -336,22 +317,16 @@ private fun StudentCamera(scanningQr: Boolean, modifier: Modifier, onQr: (String
             view.post {
                 if (!disposed) try {
                     provider = camera.get()
-                    val rotation = view.display?.rotation ?: AndroidSurface.ROTATION_0
-                    capture?.targetRotation = rotation
-                    val group = UseCaseGroup.Builder().addUseCase(preview)
-                    if (analysis != null) group.addUseCase(analysis)
-                    if (capture != null) group.addUseCase(capture)
+                    val group = UseCaseGroup.Builder().addUseCase(preview).addUseCase(analysis)
                     view.viewPort?.let { group.setViewPort(it) }
                     provider?.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, group.build())
-                    captureCallback(capture)
                 } catch (error: Exception) { errorCallback("Không mở được camera sau. Hãy mở lại màn hình chấm phiếu.") }
             }
         }, ContextCompat.getMainExecutor(context))
         onDispose {
             disposed = true
-            captureCallback(null)
-            analysis?.clearAnalyzer()
-            provider?.unbind(*listOfNotNull(preview, analysis, capture).toTypedArray())
+            analysis.clearAnalyzer()
+            provider?.unbind(preview, analysis)
             executor.shutdown()
         }
     }
@@ -359,9 +334,7 @@ private fun StudentCamera(scanningQr: Boolean, modifier: Modifier, onQr: (String
         val width = minOf(maxWidth, maxHeight * CameraScanConfig.PREVIEW_ASPECT)
         Box(Modifier.width(width).height(width / CameraScanConfig.PREVIEW_ASPECT).clipToBounds(), contentAlignment = Alignment.Center) {
             AndroidView(factory = { view }, modifier = Modifier.fillMaxSize())
-            Box(Modifier.fillMaxWidth(if (scanningQr) .70f else .88f)
-                .aspectRatio(if (scanningQr) 1f else CameraScanConfig.A4_ASPECT)
-                .border(2.dp, if (scanningQr) Color.White else Color(0xFF00E676), MaterialTheme.shapes.small))
+            Box(Modifier.fillMaxWidth(.70f).aspectRatio(1f).border(2.dp, Color.White, MaterialTheme.shapes.small))
         }
     }
 }

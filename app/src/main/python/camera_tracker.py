@@ -1,7 +1,8 @@
-"""Single-frame A4 localization for retaining the actual camera pixels.
+"""Single-frame A4 localization with fast ROI corner tracking and sharpness scoring.
 
-The adapter waits for two seconds of stable corners before capture. The full-resolution
-frame goes through OMR before any result is accepted or graded.
+Preview tracking locates the sheet via cached local corner patches, paper
+outline + corner-patch verification, or full-frame marker detection. The
+adapter retains a short burst of frames and picks the sharpest one for OMR.
 """
 from dataclasses import dataclass
 from time import perf_counter
@@ -154,8 +155,85 @@ class SheetTracker:
         return Observation(np.asarray(corners, np.float32), features,
                            float(np.median([m.side for m in selected])), len(markers))
 
+    @staticmethod
+    def _sheet_sharpness(gray, quad=None):
+        h, w = gray.shape
+        if quad is not None:
+            pts = np.asarray(quad, np.float32).reshape(4, 2)
+            x0 = max(0, int(np.floor(np.min(pts[:, 0]))))
+            x1 = min(w, int(np.ceil(np.max(pts[:, 0]))))
+            y0 = max(0, int(np.floor(np.min(pts[:, 1]))))
+            y1 = min(h, int(np.ceil(np.max(pts[:, 1]))))
+            pad_x = (x1 - x0) // 12
+            pad_y = (y1 - y0) // 12
+            x0, x1 = min(x0 + pad_x, w - 1), max(x1 - pad_x, x0 + 1)
+            y0, y1 = min(y0 + pad_y, h - 1), max(y1 - pad_y, y0 + 1)
+        else:
+            x0, x1 = w // 6, w - w // 6
+            y0, y1 = h // 6, h - h // 6
+        roi = gray[y0:y1, x0:x1]
+        if roi.size < 64:
+            return 0.0
+        return float(cv2.Laplacian(roi, cv2.CV_32F).var())
+
+    @staticmethod
+    def _expected_paper_corners(paper):
+        tl, tr, br, bl = np.asarray(paper, np.float32).reshape(4, 2)
+        return np.array([
+            tl + .075 * (tr - tl) + .049107 * (bl - tl),
+            tr + .075 * (tl - tr) + .049107 * (br - tr),
+            br + .075 * (bl - br) + .049107 * (tr - br),
+            bl + .075 * (br - bl) + .049107 * (tl - bl),
+        ], dtype=np.float32)
+
+    def _detect_in_corner_patches(self, gray, expected_centers, half_box, min_side=4.0, max_side=None):
+        h, w = gray.shape
+        selected = []
+        all_candidates = []
+        for cx, cy in expected_centers:
+            x0 = max(0, int(round(cx - half_box)))
+            y0 = max(0, int(round(cy - half_box)))
+            x1 = min(w, int(round(cx + half_box)))
+            y1 = min(h, int(round(cy + half_box)))
+            if x1 - x0 < 16 or y1 - y0 < 16:
+                return None, all_candidates
+            patch_markers = detect_markers(gray[y0:y1, x0:x1])
+            best = None
+            best_dist = float('inf')
+            for marker in patch_markers:
+                gcx = marker.center[0] + x0
+                gcy = marker.center[1] + y0
+                if marker.side < min_side or (max_side is not None and marker.side > max_side):
+                    continue
+                marker.center = (gcx, gcy)
+                marker.polygon = [[p[0] + x0, p[1] + y0] for p in marker.polygon]
+                all_candidates.append(marker)
+                dist = float(np.hypot(gcx - cx, gcy - cy))
+                if dist < best_dist:
+                    best_dist = dist
+                    best = marker
+            if best is None:
+                return None, all_candidates
+            selected.append(best)
+        sides = [m.side for m in selected]
+        if max(sides) / max(min(sides), 1.0) > 2.2:
+            return None, all_candidates
+        corners = order_points([m.center for m in selected])
+        if not self._geometry(corners, gray.shape):
+            return None, all_candidates
+        features = np.array([m.polygon for m in selected], np.float32).reshape(16, 2)
+        return Observation(corners, features, float(np.median(sides)), len(all_candidates)), all_candidates
+
+    def _track_previous_corners(self, gray):
+        if self.corners is None or self.side is None or self.frame_size != gray.shape:
+            return None, []
+        h, w = gray.shape
+        half_box = max(36, min(min(w, h) // 6, round(max(self.side, 12.0) * 3.5)))
+        return self._detect_in_corner_patches(
+            gray, self.corners, half_box, min_side=max(4.0, self.side * 0.55), max_side=self.side * 1.85)
+
     def observe(self, frame, capture_timestamp_ns=None):
-        """One-frame localization. Never wait for previous positions or sharpness."""
+        """One-frame localization with fast corner-patch tracking and sharpness measurement."""
         started = perf_counter()
         gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         height, width = gray.shape
@@ -164,20 +242,34 @@ class SheetTracker:
                  if scale < 1 else gray)
         h, w = small.shape
         self.frame_size = small.shape
-        paper = self._paper_outline(small)
-        paper_fill = 0. if paper is None else float(cv2.contourArea(paper)) / small.size
+
+        paper = None
+        paper_fill = 0.
         candidates = []
         observation = None
         detect_ms = 0.
-        # Complete close paper: retain immediately. Marker detection is deferred to OMR.
-        if paper_fill < self.MIN_PAPER_FILL:
-            began = perf_counter()
-            try:
-                candidates = detect_markers(small)
-                observation = self._detect(small, candidates)
-            except (OMRError, ValueError):
-                pass
+
+        began = perf_counter()
+        observation, candidates = self._track_previous_corners(small)
+        if observation is not None:
             detect_ms = (perf_counter() - began) * 1000
+        else:
+            paper = self._paper_outline(small)
+            paper_fill = 0. if paper is None else float(cv2.contourArea(paper)) / small.size
+            if paper is not None and paper_fill >= self.MIN_PAPER_FILL:
+                expected = self._expected_paper_corners(paper)
+                half_box = max(32, round(0.09 * min(w, h)))
+                observation, patch_candidates = self._detect_in_corner_patches(small, expected, half_box)
+                if patch_candidates:
+                    candidates = patch_candidates
+            if observation is None and paper_fill < self.MIN_PAPER_FILL:
+                try:
+                    candidates = detect_markers(small)
+                    observation = self._detect(small, candidates)
+                except (OMRError, ValueError):
+                    pass
+            detect_ms = (perf_counter() - began) * 1000
+
         self.corners = None if observation is None else observation.centers
         self.side = None if observation is None else observation.side
         self.state = 'locked' if observation is not None else 'page_detected' if paper is not None else 'searching'
@@ -192,7 +284,9 @@ class SheetTracker:
         found = observation is not None or paper is not None
         too_small = found and paper_fill < self.MIN_PAPER_FILL
         capture_ready = found and not too_small
-        capture_source = 'paper' if paper is not None else 'markers' if observation is not None else None
+        capture_source = 'markers' if observation is not None else 'paper' if paper is not None else None
+        quad = observation.centers if observation is not None else paper
+        sharpness = self._sheet_sharpness(small, quad) if found else 0.0
         message = ('Đã nhận phiếu A4.' if capture_ready else
                    'Đưa máy gần hơn — để mép giấy A4 gần sát khung xanh.' if too_small else
                    'Đưa trọn giấy A4 vào khung xanh; chạm phiếu để lấy nét nếu cần.')
@@ -201,12 +295,13 @@ class SheetTracker:
                    'paper_area_fraction': round(paper_fill, 3),
                    'sheet_area_fraction': round(marker_area, 3),
                    'marker_side_at_960px': round((self.side or 0) * 960 / w, 1),
+                   'sharpness': round(sharpness, 2),
                    'candidate_count': len(candidates), 'stable_frames': self.stable_frames,
                    'capture_source': capture_source,
                    'capture_blocker': None if capture_ready else 'move_closer' if too_small else 'paper_not_found'}
         self.last_metrics = metrics
-        quad = paper if paper is not None else self.corners
         return {'state': self.state, 'message': message,
                 'corners': None if quad is None else (quad / [w, h]).tolist(),
                 'corner_hits': corner_hits, 'corner_count': sum(hit is not None for hit in corner_hits),
+                'sharpness': round(sharpness, 2),
                 'too_small': too_small, 'capture_ready': capture_ready, 'metrics': metrics}

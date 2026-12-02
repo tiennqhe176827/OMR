@@ -41,7 +41,7 @@ class PythonRuntimeTest {
         assertEquals("searching", output.getString("state"))
     }
 
-    @Test fun fullResolutionFrameWaitsTwoSecondsAndSurvivesMovement() {
+    @Test fun fullResolutionFrameCapturesQuicklyAndSurvivesMovement() {
         val width = 1920
         val height = 2560
         val frame = ByteArray(width * height) { 50 }
@@ -50,12 +50,12 @@ class PythonRuntimeTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val scanner = Python.getInstance().getModule("android_bridge")
             .callAttr("Scanner", context.cacheDir.resolve("outline-smoke").absolutePath)
-        for (timestamp in listOf(0L, 1_000_000_000L)) {
+        for (timestamp in listOf(0L, 180_000_000L)) {
             val waiting = JSONObject(scanner.callAttr("observe_and_capture", frame, width, height, 0, timestamp).toString())
             assertEquals("stabilizing", waiting.getString("state"))
         }
         val started = android.os.SystemClock.elapsedRealtimeNanos()
-        val output = JSONObject(scanner.callAttr("observe_and_capture", frame, width, height, 0, 2_000_000_000L).toString())
+        val output = JSONObject(scanner.callAttr("observe_and_capture", frame, width, height, 0, 380_000_000L).toString())
         val elapsedMs = (android.os.SystemClock.elapsedRealtimeNanos() - started) / 1_000_000.0
         assertEquals("captured", output.getString("state"))
         assertEquals(width, output.getJSONObject("capture").getInt("width"))
@@ -64,7 +64,7 @@ class PythonRuntimeTest {
         val checksum = scanner.get("captured_frame")!!.callAttr("sum").toString()
         frame.fill(255.toByte())
         val next = JSONObject(scanner.callAttr("observe_and_capture", frame, width, height, 0, 999999L).toString())
-        assertEquals(2_000_000_000L, next.getJSONObject("capture").getLong("timestamp_ns"))
+        assertEquals(380_000_000L, next.getJSONObject("capture").getLong("timestamp_ns"))
         assertEquals(checksum, scanner.get("captured_frame")!!.callAttr("sum").toString())
         val benchmark = JSONObject().put("device", android.os.Build.MODEL)
             .put("test", "synthetic_5mp_detect_and_retain")

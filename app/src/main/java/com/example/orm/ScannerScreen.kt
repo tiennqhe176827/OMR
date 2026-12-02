@@ -4,11 +4,15 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import android.provider.Settings
 import android.view.MotionEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
@@ -17,6 +21,7 @@ import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import java.util.concurrent.TimeUnit
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -93,7 +98,7 @@ fun ScannerApp(vm: ScannerViewModel = viewModel()) {
         }
     }
     if (studentMode) {
-        StudentScanScreen(onBack = { studentMode = false })
+        StudentScanScreen(scanner = vm, onBack = { studentMode = false })
         return
     }
     if (!vm.firebaseConfigured) {
@@ -567,7 +572,7 @@ fun GradingScreen(vm: ScannerViewModel, permission: Boolean, requested: Boolean,
             }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (frozen == null) "A4 • Căn mép giấy theo khung xanh." else "Ảnh đã cố định.",
+            Text(if (frozen == null) vm.message.ifBlank { "A4 • Đưa phiếu vào khung — tự động chụp khi ổn định." } else "Ảnh đã cố định.",
                 style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
             TextButton(onClick = onDiagnostic, enabled = cameraReady && permission,
                 contentPadding = PaddingValues(horizontal = 6.dp)) { Text("Chẩn đoán") }
@@ -627,6 +632,7 @@ fun ChoiceMenu(value: String, options: List<String>, enabled: Boolean, onSelect:
     }
 }
 
+@OptIn(ExperimentalCamera2Interop::class)
 @Suppress("DEPRECATION")
 @Composable
 fun CameraPanel(vm: ScannerViewModel, modifier: Modifier) {
@@ -639,10 +645,19 @@ fun CameraPanel(vm: ScannerViewModel, modifier: Modifier) {
     var camera by remember { mutableStateOf<Camera?>(null) }
     var torch by rememberSaveable { mutableStateOf(false) }
     DisposableEffect(owner, previewView) {
+        vm.setCameraActive(true)
+        val motionLifecycle = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) vm.setCameraActive(true)
+            if (event == Lifecycle.Event.ON_STOP) vm.setCameraActive(false)
+        }
+        owner.lifecycle.addObserver(motionLifecycle)
         val future = ProcessCameraProvider.getInstance(context)
         var disposed = false
         var provider: ProcessCameraProvider? = null
-        val preview = Preview.Builder().build().also { it.surfaceProvider = previewView.surfaceProvider }
+        val previewBuilder = Preview.Builder()
+        Camera2Interop.Extender(previewBuilder)
+            .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        val preview = previewBuilder.build().also { it.surfaceProvider = previewView.surfaceProvider }
         val analysis = CameraScanConfig.analysis()
         analysis.setAnalyzer(vm.worker, vm::analyze)
         future.addListener({
@@ -656,14 +671,27 @@ fun CameraPanel(vm: ScannerViewModel, modifier: Modifier) {
                         .addUseCase(analysis)
                         .setViewPort(viewPort)
                         .build()
-                    camera = provider!!.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, group)
-                    camera?.cameraControl?.setZoomRatio(1f)
+                    val bound = provider!!.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, group)
+                    camera = bound
+                    bound.cameraControl.setZoomRatio(1f)
+                    if (previewView.width > 0 && previewView.height > 0) {
+                        val center = previewView.meteringPointFactory.createPoint(previewView.width / 2f, previewView.height / 2f)
+                        bound.cameraControl.startFocusAndMetering(
+                            FocusMeteringAction.Builder(center, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                .build()
+                        )
+                    }
                     android.util.Log.i("OMRCapture", "analysis_resolution=${analysis.resolutionInfo?.resolution}; zoom=1.0")
                     previewView.setOnTouchListener { view, event ->
                         if (event.action == MotionEvent.ACTION_UP) {
                             view.performClick()
                             val point = previewView.meteringPointFactory.createPoint(event.x, event.y)
-                            camera?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
+                            camera?.cameraControl?.startFocusAndMetering(
+                                FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                                    .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                    .build()
+                            )
                         }
                         true
                     }
@@ -672,6 +700,8 @@ fun CameraPanel(vm: ScannerViewModel, modifier: Modifier) {
         }, ContextCompat.getMainExecutor(context))
         onDispose {
             disposed = true
+            owner.lifecycle.removeObserver(motionLifecycle)
+            vm.setCameraActive(false)
             analysis.clearAnalyzer()
             camera?.cameraControl?.enableTorch(false)
             provider?.unbind(preview, analysis)
@@ -679,6 +709,21 @@ fun CameraPanel(vm: ScannerViewModel, modifier: Modifier) {
         }
     }
     LaunchedEffect(camera, torch) { camera?.cameraControl?.enableTorch(torch) }
+    LaunchedEffect(camera, vm.focusRequestTrigger) {
+        val cam = camera ?: return@LaunchedEffect
+        val target = vm.focusTargetNorm ?: return@LaunchedEffect
+        if (vm.focusRequestTrigger > 0 && previewView.width > 0 && previewView.height > 0) {
+            val pt = previewView.meteringPointFactory.createPoint(
+                target.first * previewView.width,
+                target.second * previewView.height,
+            )
+            cam.cameraControl.startFocusAndMetering(
+                FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                    .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                    .build()
+            )
+        }
+    }
     Column(modifier) {
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().background(Color.Black)) {
             val cameraWidth = minOf(maxWidth, maxHeight * CameraScanConfig.PREVIEW_ASPECT)
@@ -733,7 +778,7 @@ fun A4GuideFrame(vm: ScannerViewModel) {
                 style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.dp.toPx()))
         }
         // A marker lights up as soon as it is seen. A detected paper outline
-        // or four accepted markers starts the two-second stabilization wait.
+        // or four accepted markers starts the short burst stabilization window.
         if (hits.size == 8) for (i in 0 until 4) {
             val x = hits[i * 2]
             val y = hits[i * 2 + 1]

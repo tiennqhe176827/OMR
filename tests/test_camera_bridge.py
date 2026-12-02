@@ -76,11 +76,12 @@ class CameraBridgeTests(unittest.TestCase):
             scanner = Scanner(directory, str(self.template))
             h, w = self.gray.shape
             pixels = bytearray(self.gray.tobytes())
-            for timestamp in (0, 1_000_000_000):
-                waiting = json.loads(scanner.observe_and_capture(pixels, w, h, 0, timestamp))
-                self.assertEqual(waiting['state'], 'stabilizing')
-                self.assertIsNone(scanner.captured_frame)
-            first = json.loads(scanner.observe_and_capture(pixels, w, h, 0, 2_000_000_000))
+            waiting = json.loads(scanner.observe_and_capture(pixels, w, h, 0, 0))
+            self.assertEqual(waiting['state'], 'stabilizing')
+            self.assertIsNone(scanner.captured_frame)
+            waiting2 = json.loads(scanner.observe_and_capture(pixels, w, h, 0, 150_000_000))
+            self.assertEqual(waiting2['state'], 'stabilizing')
+            first = json.loads(scanner.observe_and_capture(pixels, w, h, 0, 360_000_000))
             self.assertEqual(first['state'], 'captured')
             self.assertEqual((first['capture']['width'], first['capture']['height']), (w, h))
             pixels[:] = bytes([255]) * len(pixels)
@@ -97,24 +98,63 @@ class CameraBridgeTests(unittest.TestCase):
             scanner.reset()
             self.assertNotEqual(json.loads(scanner.observe_and_capture(pixels, w, h, 0))['state'], 'captured')
 
-    def test_countdown_restarts_on_motion_loss_pause_or_long_gap(self):
+    def test_fast_stabilization_tolerates_slight_shake_and_single_miss(self):
         with tempfile.TemporaryDirectory() as directory:
             scanner = Scanner(directory, str(self.template))
             corners = np.array([[.1, .1], [.9, .1], [.9, .9], [.1, .9]])
-            def observe(seconds, points=corners, ready=True):
+            def observe(ms, points=corners, ready=True, gyro=0.05):
                 report = {'capture_ready': ready, 'corners': points.tolist() if ready else None}
-                result = scanner._automatic_capture_ready(report, int(seconds * 1_000_000_000))
+                result = scanner._automatic_capture_ready(report, int(ms * 1_000_000), gyro)
                 return result, report
             self.assertFalse(observe(0)[0])
-            self.assertEqual(observe(1)[1]['capture_wait_ms'], 1000)
-            self.assertEqual(observe(2, corners + .05)[1]['capture_wait_ms'], 2000)
-            self.assertFalse(observe(3, ready=False)[0])
-            self.assertEqual(observe(4)[1]['capture_wait_ms'], 2000)
-            scanner.cancel_pending_capture()
-            self.assertEqual(observe(5)[1]['capture_wait_ms'], 2000)
-            self.assertEqual(observe(8)[1]['capture_wait_ms'], 2000)
-            self.assertFalse(observe(9)[0])
-            self.assertTrue(observe(10)[0])
+            # A brief single-frame miss must not wipe progress.
+            self.assertFalse(observe(120, ready=False)[0])
+            # Slight handheld jitter (~2.5%) stays within step tolerance.
+            self.assertFalse(observe(240, corners + .025)[0])
+            # Ready right at >= 350ms without waiting 2 seconds.
+            self.assertTrue(observe(360, corners + .035)[0])
+            # Long pause resets window cleanly.
+            self.assertFalse(observe(2000)[0])
+            self.assertGreater(observe(2100)[1]['capture_wait_ms'], 0)
+
+    def test_burst_buffer_picks_sharpest_frame_and_retries_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scanner = Scanner(directory, str(self.template))
+            h, w = self.gray.shape
+            blurry = cv2.GaussianBlur(self.gray, (21, 21), 6.0)
+            # Frame 1 & 2 sharp, Frame 3 (final trigger) slightly blurred with hand motion.
+            self.assertEqual(json.loads(scanner.observe_and_capture(self.gray.tobytes(), w, h, 0, 0))['state'], 'stabilizing')
+            self.assertEqual(json.loads(scanner.observe_and_capture(self.gray.tobytes(), w, h, 0, 180_000_000))['state'], 'stabilizing')
+            captured = json.loads(scanner.observe_and_capture(blurry.tobytes(), w, h, 0, 380_000_000, gyro_motion=0.4))
+            self.assertEqual(captured['state'], 'captured')
+            np.testing.assert_array_equal(scanner.captured_frame, self.gray)
+            output = json.loads(scanner.analyze_captured())
+            self.assertEqual(output['state'], 'result', output.get('message'))
+
+    def test_two_step_preview_and_full_frame_flow(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scanner = Scanner(directory, str(self.template))
+            h, w = self.gray.shape
+            small = cv2.resize(self.gray, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+            sh, sw = small.shape
+            for ts in (0, 180_000_000, 380_000_000):
+                p = json.loads(scanner.observe_preview(small.tobytes(), sw, sh, 0, ts))
+                self.assertTrue(p['want_full_frame'])
+                final_res = json.loads(scanner.submit_full_frame(self.gray.tobytes(), w, h, 0, ts))
+            self.assertEqual(final_res['state'], 'captured')
+            output = json.loads(scanner.analyze_captured())
+            self.assertEqual(output['state'], 'result')
+
+    def test_analyze_captured_retries_second_candidate_on_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scanner = Scanner(directory, str(self.template))
+            bad = np.full_like(self.gray, 255)
+            scanner.candidate_frames = [bad, self.gray.copy()]
+            scanner.captured_frame = bad
+            scanner.capture_info = {'trigger': 'automatic'}
+            output = json.loads(scanner.analyze_captured())
+            self.assertEqual(output['state'], 'result')
+            self.assertEqual(output['candidates_tried'], 2)
 
     def test_manual_capture_bypasses_countdown(self):
         with tempfile.TemporaryDirectory() as directory:

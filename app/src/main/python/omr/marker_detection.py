@@ -92,7 +92,9 @@ def detect_markers(image: np.ndarray, cfg: MarkerConfig = DEFAULT.marker) -> lis
             locally_dark = (contrast >= cfg.min_local_contrast and
                             background-ink_mean >= cfg.min_local_darkness_delta and
                             solid >= cfg.min_solid_ink_fraction)
-            if blackness < cfg.min_blackness and not locally_dark:
+            has_local_edge = (contrast >= cfg.min_absolute_local_contrast and
+                              background-ink_mean >= cfg.min_absolute_darkness_delta)
+            if (blackness < cfg.min_blackness or not has_local_edge) and not locally_dark:
                 continue
             side = float(np.sqrt(area))
             if any(np.linalg.norm(np.asarray(m.center) - (cx, cy)) < cfg.dedup_distance * side for m in candidates):
@@ -187,3 +189,17 @@ def select_corner_markers(markers: list[Marker], image_shape,
         raise MarkerDetectionError("No consistent outer marker quadrilateral")
     logger.info("Corner markers selected via brute-force strategy")
     return best
+
+
+def detect_corner_markers_with_recovery(image: np.ndarray,
+                                        cfg: MarkerConfig = DEFAULT.marker) -> tuple[list[Marker], np.ndarray, str]:
+    """Detect all candidate markers and corner quad, falling back to gentle sharpening on soft blur."""
+    try:
+        markers = detect_markers(image, cfg)
+        return markers, select_corner_markers(markers, image.shape, cfg), 'standard'
+    except MarkerDetectionError:
+        gray = grayscale(image)
+        blurred = cv2.GaussianBlur(gray, (0, 0), 2.0)
+        sharpened = cv2.addWeighted(gray, 1.6, blurred, -0.6, 0)
+        markers = detect_markers(sharpened, cfg)
+        return markers, select_corner_markers(markers, image.shape, cfg), 'sharpened'

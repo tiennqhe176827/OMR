@@ -6,7 +6,7 @@ from .errors import OMRError, TemplateError, AlignmentError
 from .io import read_image
 from .template_loader import load_template
 from .quality import assess_quality, validate_quality
-from .marker_detection import detect_markers, select_corner_markers
+from .marker_detection import detect_markers, detect_corner_markers_with_recovery, select_corner_markers
 from .orientation import resolve_orientation
 from .alignment import validate_alignment
 from .roi_extraction import extract_main_regions, crop, pixel_rect, REGION_NAMES
@@ -51,11 +51,11 @@ def process_exam_sheet(image_path: str | np.ndarray, template_path: str, debug: 
         if reference.shape[:2] != (height, width):
             raise TemplateError("Reference dimensions differ from canonical_size")
         if corners is None:
-            markers = detect_markers(image)
+            markers, corners, detection_mode = detect_corner_markers_with_recovery(image)
             if debug:
                 artifacts['02_marker_candidates'] = draw_markers(image, markers)
-            corners = select_corner_markers(markers, image.shape)
             quality['marker_detection'] = {'status': 'ok', 'candidate_count': len(markers),
+                                           'mode': detection_mode,
                                            'confidence': float(np.mean([m.blackness for m in markers]))}
             if debug:
                 artifacts['03_markers_selected'] = draw_markers(image, markers, corners)
@@ -81,13 +81,30 @@ def process_exam_sheet(image_path: str | np.ndarray, template_path: str, debug: 
         else:
             result['alignment']['coordinate_model'] = 'homography'
         scoring_template = template
-        if alignment.get('local_mesh') is not None:
+        max_local_err = max(alignment.get('local_block_errors_px', {}).values(), default=0.0)
+        if alignment.get('grid_registration') is not None:
+            scoring_template, grid_report = register_grids(
+                warped, reference, template,
+                max_displacement=DEFAULT.geometry.grid_fallback_max_displacement,
+                min_correlation=DEFAULT.geometry.grid_fallback_min_correlation,
+                precomputed_reports=alignment['grid_registration'])
+            result['alignment']['grid_registration'] = grid_report
+        elif alignment.get('local_mesh') is not None:
             try:
                 scoring_template, grid_report = register_grids(warped, reference, template)
             except AlignmentError as exc:
                 details = {**alignment, 'status': 'failed', 'grid_failure': str(exc)}
                 raise AlignmentError(str(exc), details, warped) from exc
             result['alignment']['grid_registration'] = grid_report
+        elif max_local_err > DEFAULT.geometry.grid_refine_above_error:
+            try:
+                scoring_template, grid_report = register_grids(
+                    warped, reference, template,
+                    max_displacement=DEFAULT.geometry.grid_fallback_max_displacement,
+                    min_correlation=DEFAULT.geometry.grid_fallback_min_correlation)
+                result['alignment']['grid_registration'] = grid_report
+            except AlignmentError:
+                scoring_template = template
         if debug:
             artifacts['04_warped'] = warped.copy()
             artifacts['05_alignment'] = draw_alignment(warped, alignment)

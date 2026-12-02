@@ -7,8 +7,9 @@ from .orientation import edge_error, stable_mask
 from .perspective import warp_sheet
 from .errors import AlignmentError
 from .preprocessing import grayscale
-from .roi_extraction import REGION_NAMES, crop
+from .roi_extraction import REGION_NAMES, crop, pixel_rect
 from .local_warp import build_marker_mesh, warp_with_mesh
+from .grid_registration import register_grids
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +43,21 @@ def bounded_affine_correction(pairs, expected, size, cfg):
     return correction
 
 
-def check_local_anchors(warped, reference, template, cfg):
+def _warp_block_for_anchor_check(warped_gray, region, block_rect, affine, pad):
+    h_img, w_img = warped_gray.shape[:2]
+    rect = pixel_rect(block_rect, (region.w, region.h))
+    x0, y0 = region.x + rect.x, region.y + rect.y
+    px0, py0 = max(0, x0 - pad), max(0, y0 - pad)
+    px1, py1 = min(w_img, x0 + rect.w + pad), min(h_img, y0 + rect.h + pad)
+    patch = warped_gray[py0:py1, px0:px1]
+    # affine maps reference-block coords -> warped-block coords. Shift into padded patch coords.
+    shifted = np.asarray(affine, dtype=np.float32).copy()
+    shifted[:, 2] += np.array([x0 - px0, y0 - py0], dtype=np.float32)
+    return cv2.warpAffine(patch, shifted, (rect.w, rect.h),
+                          flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+
+
+def check_local_anchors(warped, reference, template, cfg, block_affines=None):
     """Check printed ring/frame anchors per block to reject local bending/drift."""
     # Scanner whitening can suppress faint printed rings below fixed Canny
     # thresholds. Normalize local contrast on BOTH images before comparing edges.
@@ -50,20 +65,29 @@ def check_local_anchors(warped, reference, template, cfg):
     clahe = cv2.createCLAHE(clipLimit=cfg.anchor_clahe_clip,
                           tileGridSize=(cfg.anchor_clahe_tiles, cfg.anchor_clahe_tiles))
     ref_edges = cv2.Canny(clahe.apply(grayscale(reference)), cfg.edge_threshold, cfg.edge_threshold*2)
-    test_edges = cv2.Canny(clahe.apply(grayscale(warped)), cfg.edge_threshold, cfg.edge_threshold*2)
+    warped_gray = grayscale(warped)
+    test_edges = cv2.Canny(clahe.apply(warped_gray), cfg.edge_threshold, cfg.edge_threshold*2)
     mask = stable_mask(template, reference.shape)
     ref_edges[mask == 0] = 0
     distances = cv2.distanceTransform(255-test_edges, cv2.DIST_L2, 3)
+    pad = int(np.ceil(cfg.grid_fallback_max_displacement)) + 4
     errors, drifting = {}, []
     for name in REGION_NAMES:
-        roi_edges, _ = crop(ref_edges, template['regions'][name])
+        roi_edges, region = crop(ref_edges, template['regions'][name])
         roi_dist, _ = crop(distances, template['regions'][name])
         for block in template[name]['blocks']:
             edges, _ = crop(roi_edges, block['rect'])
-            dist, _ = crop(roi_dist, block['rect'])
             key = f"{name}/{block['id']}"
             if np.count_nonzero(edges) < cfg.local_alignment_min_edges:
                 raise AlignmentError(f"Insufficient independent printed anchors: {key}")
+            if block_affines and key in block_affines:
+                aligned = _warp_block_for_anchor_check(
+                    warped_gray, region, block['rect'],
+                    block_affines[key]['template_block_to_warped_block'], pad)
+                aligned_edges = cv2.Canny(clahe.apply(aligned), cfg.edge_threshold, cfg.edge_threshold*2)
+                dist = cv2.distanceTransform(255 - aligned_edges, cv2.DIST_L2, 3)
+            else:
+                dist, _ = crop(roi_dist, block['rect'])
             error = float(np.mean(np.minimum(dist[edges > 0], cfg.edge_distance_cap)))
             errors[key] = error
             if error > cfg.local_alignment_max_error:
@@ -183,15 +207,37 @@ def validate_alignment(warped, matrix, original, template, reference,
     details = diagnostics('failed', error, edges)
     if error > cfg.alignment_max_error or edges > cfg.alignment_edge_max:
         raise AlignmentError(f"Marker error={error:.2f}px, printed-anchor error={edges:.2f} preview px", details, warped)
+    grid_report = None
     try:
         local_errors = check_local_anchors(warped, reference, template, cfg)
     except AlignmentError as exc:
-        details['local_failure'] = str(exc)
-        raise AlignmentError(str(exc), details, warped) from exc
+        if local_mesh is None:
+            try:
+                _, candidate_report = register_grids(
+                    warped, reference, template, cfg,
+                    max_displacement=cfg.grid_fallback_max_displacement,
+                    min_correlation=cfg.grid_fallback_min_correlation)
+                local_errors = check_local_anchors(warped, reference, template, cfg, block_affines=candidate_report)
+                grid_report = candidate_report
+                refined = True
+                methods.append('ecc_grid_fallback')
+            except AlignmentError as fallback_exc:
+                refinement_rejections.append({'method': 'ecc_grid_fallback', 'reason': str(fallback_exc)})
+                details['refinement_rejections'] = list(refinement_rejections)
+                details['local_failure'] = str(exc)
+                raise AlignmentError(str(exc), details, warped) from exc
+        else:
+            details['local_failure'] = str(exc)
+            raise AlignmentError(str(exc), details, warped) from exc
     logger.info("Alignment error = %.3f px", error)
-    return warped, matrix, {**details, 'status': 'ok', 'error_px': error, 'edge_error_preview_px': edges,
-                            'auxiliary_matched': len(pairs), 'auxiliary_expected': len(expected),
-                            'refined': refined, 'confidence': float(np.exp(-error/cfg.alignment_max_error)),
-                            'local_block_errors_px': local_errors,
-                            'local_mesh': local_mesh,
-                            'anchors': [{'expected': expected[p[0]].tolist(), 'observed': p[2].tolist()} for p in pairs]}
+    output = {**details, 'status': 'ok', 'error_px': error, 'edge_error_preview_px': edges,
+              'auxiliary_matched': len(pairs), 'auxiliary_expected': len(expected),
+              'refined': refined, 'refinement_methods': list(methods),
+              'refinement_rejections': list(refinement_rejections),
+              'confidence': float(np.exp(-error/cfg.alignment_max_error)),
+              'local_block_errors_px': local_errors,
+              'local_mesh': local_mesh,
+              'anchors': [{'expected': expected[p[0]].tolist(), 'observed': p[2].tolist()} for p in pairs]}
+    if grid_report is not None:
+        output['grid_registration'] = grid_report
+    return warped, matrix, output
